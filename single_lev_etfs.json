@@ -1,5 +1,5 @@
 {
- "updated": "2026-10-31",
+ "updated": "2026-12-01",
  "source": "stockanalysis.com 发行商页面的基金全称",
  "rule": "单股 ETF 做多倍率 > 1，做空倍率 ≤ −1；GOOG 并入 GOOGL",
  "stocks": {
