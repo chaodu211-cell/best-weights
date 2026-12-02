@@ -28,8 +28,10 @@ from datetime import date, timedelta
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 HIST = os.path.join(BASE, "hist")
-SOURCE_YEARS = 10     # 数据源窗口
-AHEAD_DAYS = 180      # 月末早于"今天 − 10 年 + 180 天"就存档：留半年余量，流水线停几个月、缓存丢了也不会漏
+SOURCE_YEARS = 5      # 数据源窗口。原为 10；2026-12-02 发现 stockanalysis 请求 10Y 只返回 5 年（2021-12 起），
+                      # 2017-05 以后、数据源窗口以前的月份只存在于 Actions 缓存里，缓存一丢就补不回来。改成 5 后，
+                      # 下一次流水线会把缓存里这段（约 2017-05 ~ 2022-04）一次性存进 hist/；已有的月份不动。
+AHEAD_DAYS = 180      # 月末早于"今天 − SOURCE_YEARS 年 + 180 天"就存档：留半年余量，流水线停几个月、缓存丢了也不会漏
 MIN_OVERLAP = 20      # 本地旧行与新数据至少重叠这么多天才接
 MAX_SPREAD = 0.01     # 重叠区间复权比例的离散度上限：超过说明不是同一只票（代码被别的公司沿用）或数据有问题
 HEADER = ["sym", "date", "next", "fwd", "rawclose", "volume"]
