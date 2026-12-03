@@ -52,39 +52,36 @@ for nm, w in (("训练窗", TRAIN), ("样本外", OOS)):
 allg = g
 print(f"  对照：全部 VIX≥30 {len(allg)} 天 后30 {allg.f30.mean()*100:+.1f}% 后63 {allg.f63.mean()*100:+.1f}%（为负 {(allg.f63<0).mean()*100:.0f}%） 最深 {allg.mae30.mean()*100:.1f}%")
 
-print("\n③ 替代量（只在有个股数据的两段；VIX≥30 的日子里与之后收益的秩相关，正号＝读数越高之后越好）")
-cands = {}
-for seg in ("A", "B"):
-    st = B[seg]["st"]
-    sr, mr = st["sret"], st["mret"]
-    # a. 行业收益离散度：11 个行业 20 日收益的截面标准差（高＝跌得集中在少数行业，低＝普跌）
-    s20 = (1 + sr.fillna(0)).rolling(20).apply(np.prod, raw=True) - 1
-    disp = s20.std(axis=1)
-    # b. 头部行业相对表现：当日成交额前两大行业 20 日收益（按占比加权）减全市场
-    m20 = (1 + mr.fillna(0)).rolling(20).apply(np.prod, raw=True) - 1
-    sh = st["share"]
-    top_rel = pd.Series(np.nan, index=sh.index)
-    for t in sh.index:
-        r = sh.loc[t].dropna()
-        if len(r) < 2 or t not in s20.index:
-            continue
-        a = r.nlargest(2)
-        top_rel.loc[t] = (s20.loc[t, a.index] * a / a.sum()).sum() - m20.loc[t]
-    # c. 下跌成交额占比（5 日均）：成交额落在当日下跌个股上的比例，抛售是否全面
-    down5 = st["down_dv"].rolling(5).mean()
-    # d. TOP2 的 20 日变化（原始占比）：集中度是在升还是在降
-    d20 = st["top2"] - st["top2"].shift(20)
-    for k, v in (("行业离散度", disp), ("头部行业相对20日", top_rel), ("下跌成交额占比5日", down5), ("TOP2的20日变化", d20)):
-        cands.setdefault(k, []).append(v)
-C = pd.DataFrame({k: pd.concat(v).sort_index() for k, v in cands.items()})
+print("\n③ 替代量（VIX≥30 的日子里与之后收益的秩相关，正号＝读数越高之后越好）")
+# 行业数据：hist/（2026-12-03 起补到 2022-04）在 2022-05 之前，本地 raw/ 在之后，不重叠
+cut = pd.Timestamp("2022-05-01")
+SA, SB = B["A"]["st"], B["B"]["st"]
+def cat(k):
+    a, b = SA[k], SB[k]
+    return pd.concat([a.loc[:cut - pd.Timedelta(days=1)], b.loc[cut:]])
+sr, mr, sh, t2raw, down = cat("sret"), cat("mret"), cat("share"), cat("top2"), cat("down_dv")
+# a. 行业收益离散度：11 个行业 20 日收益的截面标准差（高＝跌得集中在少数行业，低＝普跌）
+s20 = (1 + sr.fillna(0)).rolling(20).apply(np.prod, raw=True) - 1
+disp = s20.std(axis=1)
+# b. 头部行业相对表现：当日成交额前两大行业 20 日收益（按占比加权）减全市场
+m20 = (1 + mr.fillna(0)).rolling(20).apply(np.prod, raw=True) - 1
+top_rel = pd.Series(np.nan, index=sh.index)
+for t in sh.index:
+    r = sh.loc[t].dropna()
+    if len(r) < 2:
+        continue
+    a = r.nlargest(2)
+    top_rel.loc[t] = (s20.loc[t, a.index] * a / a.sum()).sum() - m20.loc[t]
+# c. 下跌成交额占比（5 日均）；d. TOP2 原始占比的 20 日变化
+C = pd.DataFrame({"行业离散度": disp, "头部行业相对20日": top_rel,
+                  "下跌成交额占比5日": down.rolling(5).mean(), "TOP2的20日变化": t2raw - t2raw.shift(20)})
 gg = g.join(C, how="inner")
-for k in C.columns:
-    a = gg.loc[OOS[0]:OOS[1]]; b = gg.loc["2022-01-01":]
-    print(f"  {k:12s} 2007-16 {len(a.dropna(subset=[k])):3d} 天 后30 {sp(a,k,'f30'):+.2f} 后63 {sp(a,k,'f63'):+.2f}   "
-          f"2022-26 {len(b.dropna(subset=[k])):3d} 天 后30 {sp(b,k,'f30'):+.2f} 后63 {sp(b,k,'f63'):+.2f}")
-print(f"  {'TOP2(对照)':12s} 2007-16 后30 {sp(gg.loc[OOS[0]:OOS[1]],'top2','f30'):+.2f} 后63 {sp(gg.loc[OOS[0]:OOS[1]],'top2','f63'):+.2f}   "
-      f"2022-26 后30 {sp(gg.loc['2022-01-01':],'top2','f30'):+.2f} 后63 {sp(gg.loc['2022-01-01':],'top2','f63'):+.2f}")
+pers = {"2007-16": OOS, "2017-21": ("2017-01-01", "2021-12-31"), "2022-26": ("2022-01-01", "2026-12-31")}
+for k in list(C.columns) + ["top2"]:
+    cells = []
+    for nm, (a, b) in pers.items():
+        d = gg.loc[a:b]
+        cells.append(f"{nm} {len(d.dropna(subset=[k])):3d} 天 后30 {sp(d,k,'f30'):+.2f} 后63 {sp(d,k,'f63'):+.2f}")
+    print(f"  {k:12s} " + "   ".join(cells))
 print("\n与 TOP2 分位的相关（VIX≥30 的日子）：", {k: round(sp(gg, k, "top2"), 2) for k in C.columns})
-last = C.loc["2026-11-10":].round(3)
-print(last.to_string())
 V.to_csv("TOP2起决定作用的日子.csv", index=False, encoding="utf-8")
