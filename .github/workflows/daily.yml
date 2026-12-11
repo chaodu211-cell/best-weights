@@ -9,19 +9,21 @@ name: daily
 #   · Claude 的定时任务：北京时间 21:00 前后读取上面那个页面，更新 Artifact，
 #     出现红点 / 空心红点 / 蓝点、或任一分项连续 5 日 > 90 时推送到手机。
 #
-# Actions 的 cron 曾晚到数小时。主运行提前，另设两个错开整点的补跑。
+# Actions 的 cron 曾晚到数小时。主运行提前，另设三个错开整点的补跑。
 # 仍可用 workflow_dispatch 手动触发；定时补跑按线上数据截止日判断是否跳过。
 # Cboe 的 VX 结算价约在纽约午夜后才更新，主运行通常只拿到前一日：vix 期限结构未覆盖截止日时补跑照跑，
-# 05:47 那次补上当日读数，赶在下一个收盘前发布。
+# 凌晨 01:53 与 05:47 两次补上当日读数，赶在下一个收盘前发布（cron 晚到数小时也仍有余量）。
 #
 # raw/ 原始日线不进 git，用 actions/cache 在两次运行之间保存。数据源只给 10 年，更早的部分由 hist/（进 git）
 # 补回：缓存丢了也能从 hist/ 还原出 2004 年起的长历史（hist_store.py）。
 on:
   schedule:
-    # 纽约时间：收盘后 17:17 主更新，22:11 和下个工作日 05:47 补跑。
+    # 纽约时间：收盘后 17:17 主更新，22:11、次日凌晨 01:53 和 05:47 补跑。
     - cron: "17 17 * * 1-5"
       timezone: "America/New_York"
     - cron: "11 22 * * 1-5"
+      timezone: "America/New_York"
+    - cron: "53 1 * * 2-6"   # 周二至周六凌晨，对应周一至周五收盘
       timezone: "America/New_York"
     - cron: "47 5 * * 1-5"
       timezone: "America/New_York"
