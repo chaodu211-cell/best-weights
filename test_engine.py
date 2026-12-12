@@ -672,11 +672,12 @@ def t_threshold_precision():
     cal = pd.bdate_range("2026-09-25", periods=80)
     temp = pd.Series(90.0, index=cal)
     values = {"hot": pd.Series(False, index=cal), "hot_ad": pd.Series(False, index=cal),
-              "th_ad": pd.Series(81.12345, index=cal), "fwd": pd.Series(np.nan, index=cal)}
+              "th_ad": pd.Series(81.12345, index=cal), "fwd": pd.Series(np.nan, index=cal),
+              "th_red": pd.Series(82.6543, index=cal)}
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "prereg.csv"
         path.write_text("信号,首日,温度,门槛,登记时间\n固定门槛,2026-09-25,90.0,82.1,2026-09-25 16:00\n", encoding="utf-8")
-        with patch.object(M, "PREREG_CSV", str(path)), patch.object(A, "ALT_TH", 82.65):
+        with patch.object(M, "PREREG_CSV", str(path)):
             original = path.read_bytes()
             old = M.prereg(values, temp, A, log=True)
             chk("登记：历史门槛82.1及原有字节保留", path.read_bytes() == original and old["rows"][0]["th"] == 82.1)
@@ -684,7 +685,7 @@ def t_threshold_precision():
             values["hot_ad"].iloc[60] = True
             out = M.prereg(values, temp, A, log=True)
             new_rows = out["rows"][1:]
-            chk("登记：新固定门槛完整保留82.65", new_rows[0]["th"] == 82.65 and path.read_bytes().startswith(original))
+            chk("登记：实心红点记当天滚动门槛（两位小数）", new_rows[0]["th"] == 82.65 and path.read_bytes().startswith(original))
             chk("登记：自适应门槛沿用一位小数", new_rows[1]["th"] == 81.1)
             appended = path.read_bytes()
             M.prereg(values, temp, A, log=True)

@@ -111,7 +111,13 @@ ALT_W = {"narrow": 1.0, "top2": 2.0, "lev": 3.0, "vix_abs": 2.0, "topshare": 1.0
 # 连 3 日温度第 64~66 高并列 82.64850，第 67 高 82.53369，第 68 高 82.48730，67 天的门槛区间为
 # [82.48730, 82.53369)，取 82.5（67 天/7 事件，回到设计频率 67/2249）。新增的 4 天是 2021-11-11/12/15、2024-05-28。
 # 训练窗之后 30 日 QQQ：82.65 为 63 天、比基准 −8.61pp、82% 为负；82.5 为 67 天、−8.02pp、77% 为负（重标只对齐频率，不按成绩挑）。
-ALT_TH = 82.5
+ALT_TH = 82.5   # 2026-12-12 起实心红点不再用这个固定门槛，只留作历史标定记录与对照（见下方 RED_ROLL_*）
+# —— 实心红点门槛改为滚动 5 年分位（2026-12-12）——
+# 固定门槛是用 2017-10~2026-09 全部数据一次标定的，回测里用了"未来"才知道的门槛。改为：前一日及以前
+# 5 年（至少 2 年）「连 3 日最低温度」的第 1−67/2249 分位，触发频率仍按设计值 ALT_DESIGN_RATE，无前视。
+# 对 strategy- 设置_11 的回测（2007-2026）：固定 82.5 为 99.3%/−38.4%；滚动 3 年 94.9%/−44.3%、
+# 5 年 96.9%/−38.4%、10 年 91.4%/−38.4%；全部按年重标为 78~84%。取 5 年。
+RED_ROLL_WIN, RED_ROLL_MINP = 1260, 504
 ALT_PERSIST = 3
 
 # —— 红点有效性检验（2026-09-24 加，只加显示与一种并列信号，不改上面的红点）——
@@ -392,15 +398,22 @@ def blue_temperature(adj_like, judge=True):
 
 # ───────────────────────── 红点有效性检验 ─────────────────────────
 
+def red_threshold(temp):
+    """实心红点门槛：前一日及以前 RED_ROLL_WIN 日（至少 RED_ROLL_MINP 日）连 3 日最低温度的同频分位。"""
+    t3 = temp.rolling(ALT_PERSIST, min_periods=ALT_PERSIST).min()
+    return t3.shift(1).rolling(RED_ROLL_WIN, min_periods=RED_ROLL_MINP).quantile(1 - ALT_DESIGN_RATE)
+
+
 def validity(temp, px):
     """红点有效性检验要用的几条序列，全部只用当时已有的数据。
 
     temp: 最优拟合红点温度（全历史）；px: 标的收盘（与 temp 同索引）。
-    返回 dict：t3（连 3 日温度）、hot（固定门槛红点）、th_ad（自适应门槛）、hot_ad（自适应红点）、
+    返回 dict：t3（连 3 日温度）、hot（滚动 5 年门槛红点）、th_red（其门槛）、th_ad（自适应门槛）、hot_ad（自适应红点）、
     ic（滚动 IC，月末更新后前向填充）、ic_m（只含月末那几个点）、fwd（之后 FWD 日收益）。
     """
     t3 = temp.rolling(ALT_PERSIST, min_periods=ALT_PERSIST).min()
-    hot = (t3 > ALT_TH).fillna(False)
+    th_red = red_threshold(temp)
+    hot = (t3 > th_red).fillna(False)
     th_ad = t3.shift(1).rolling(AD_WIN, min_periods=AD_MINP).quantile(1 - ALT_DESIGN_RATE)
     hot_ad = (t3 > th_ad).fillna(False)
     fwd = px.shift(-FWD) / px - 1
@@ -414,7 +427,7 @@ def validity(temp, px):
         m = a.notna() & b.notna()
         if m.sum() >= IC_WIN * 0.8:
             ic.loc[t] = a[m].corr(b[m], method="spearman")
-    return dict(t3=t3, hot=hot, th_ad=th_ad, hot_ad=hot_ad, ic=ic.ffill(), ic_m=ic.dropna(), fwd=fwd)
+    return dict(t3=t3, hot=hot, th_red=th_red, th_ad=th_ad, hot_ad=hot_ad, ic=ic.ffill(), ic_m=ic.dropna(), fwd=fwd)
 
 
 def events(flag, gap=FWD):

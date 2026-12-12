@@ -124,7 +124,8 @@ def prereg(V, temp, A, log):
            if os.path.exists(PREREG_CSV) else pd.DataFrame(columns=PREREG_COLS))
     start, now = pd.Timestamp(A.PREREG_FROM), pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
     # 固定门槛保留标定精度，自适应门槛沿用一位小数的登记格式。
-    sigs = (("固定门槛", V["hot"], lambda t: A.ALT_TH),
+    # 实心红点 2026-12-12 起用滚动门槛，登记时记当天门槛；信号名沿用「固定门槛」以免拆开历史登记。
+    sigs = (("固定门槛", V["hot"], lambda t: round(float(V["th_red"].get(t)), 2)),
             ("自适应门槛", V["hot_ad"], lambda t: round(float(V["th_ad"].get(t)), 1)))
     new = []
     for key, flag, th in sigs:
@@ -453,7 +454,9 @@ def patch(d, E, A, log=False):
 
     d["temperature_sell"] = num(ta.iloc[-1])
     d["series"]["temperature_sell"] = ser(temp_alt)
-    d["sell_threshold"] = A.ALT_TH
+    th_red = A.red_threshold(temp_alt)            # 实心红点门槛：滚动 5 年分位（2026-12-12 起）
+    d["sell_threshold"] = num(th_red.reindex(dates).iloc[-1], 2)
+    d["series"]["th_red"] = ser(th_red)
     d["sell_weights"] = {k: v for k, v in A.ALT_W.items()}
     d["sell_labels"] = {k: A.LABELS.get(k, k) for k in A.ALT_W}
     d["alt"] = {"legs": list(A.ALT_LEGS), "lev_inner": list(A.LEV_INNER),
@@ -477,9 +480,8 @@ def patch(d, E, A, log=False):
     d["ndx_label"] = TARGET_LABEL
 
     # —— 红点旗标重算；黑框整条摘掉；蓝点原样保留 ——
-    hot = (ta > A.ALT_TH)
-    if A.ALT_PERSIST > 1:
-        hot = (hot.rolling(A.ALT_PERSIST, min_periods=A.ALT_PERSIST).sum() == A.ALT_PERSIST)
+    t3 = ta.rolling(A.ALT_PERSIST, min_periods=A.ALT_PERSIST).min()
+    hot = t3 > th_red.reindex(dates)
     d["alerts"]["flags"]["hot"] = [bool(x) for x in hot.fillna(False).values]
     for box in (d["alerts"].get(k) for k in ("flags", "counts", "persist")):
         if isinstance(box, dict):      # persist 在生产结构里是个整数，不是字典
@@ -553,7 +555,7 @@ def patch(d, E, A, log=False):
         ic_end = f"{temp_alt.index[j]:%Y-%m-%d}"
     lastv = lambda s_: (lambda z: None if z.empty else z.iloc[-1])(s_.reindex(dates).dropna())
     d["validity"] = {
-        "th_fixed": A.ALT_TH, "th_ad_now": num(lastv(V["th_ad"])),
+        "th_fixed": num(lastv(V["th_red"]), 2), "th_ad_now": num(lastv(V["th_ad"])),
         "ad_win": A.AD_WIN, "ad_minp": A.AD_MINP, "ic_win": A.IC_WIN, "fwd": A.FWD,
         "ic_now": num(lastv(V["ic"]), 3), "ic_month": (f"{icm.index[-1]:%Y-%m}" if len(icm) else None),
         "ic_window_end": ic_end,
@@ -597,7 +599,9 @@ def patch(d, E, A, log=False):
             r["name"] = "红点预警（最优拟合）"
             lo, mid, hi = A.VIX_ANCHORS
             r["desc"] = (
-                f"<b>触发</b>：红点温度 > {A.ALT_TH:g}，连续 {A.ALT_PERSIST} 个交易日。<br>"
+                f"<b>触发</b>：红点温度 > 门槛，连续 {A.ALT_PERSIST} 个交易日。<b>门槛</b> = 前一日及以前 {A.RED_ROLL_WIN // 252} 年"
+                f"（至少 {A.RED_ROLL_MINP // 252} 年）「连 {A.ALT_PERSIST} 日最低温度」的第 {100 - A.ALT_DESIGN_RATE * 100:.1f} 分位，"
+                f"今天 {d['sell_threshold']:g}（2026-12-12 前为固定 {A.ALT_TH:g}）。<br>"
                 f"<b>红点温度</b> = " + " + ".join(f"{A.LABELS[k]} × {pc[k]:.0f}%" for k in
                                                    sorted(A.ALT_W, key=lambda k: -A.ALT_W[k])) + "。<br>"
                 f"除 VIX 外，各项都取过去 {E.WINDOW} 个交易日的滚动分位（0~100）：<br>"
