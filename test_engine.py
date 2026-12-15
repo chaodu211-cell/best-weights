@@ -763,6 +763,19 @@ def t_erp_point_in_time():
             and t.iloc[2]["首次看到"] == "2020-11-20" and t.iloc[3]["首次看到"] == "" and "修订" in t.iloc[3]["说明"])
         chk("引擎读发布记录：修订行不改可用日", E.load_eps_log(p) == {pd.Timestamp("2020-09-30"): pd.Timestamp("2020-11-20")})
         chk("同一天重跑不重复追加", F.update_eps_log([["2020-09-30", "105"]] + nom, path=p, today="2020-11-27") == 0)
+        n4 = F.update_eps_log([["2020-12-31", "110"], ["2020-09-30", "105"]] + nom, path=p, today="2021-04-01",
+                              avail={"2020-12-31": "2021-03-16", "2020-09-30": "2020-12-14"})
+        lg = E.load_eps_log(p)
+        chk("手工补录：按正常发布时间可用，不按补录日；已记更早的不动", n4 == 1
+            and lg[pd.Timestamp("2020-12-31")] == pd.Timestamp("2021-03-16")
+            and lg[pd.Timestamp("2020-09-30")] == pd.Timestamp("2020-11-20"), str(lg))
+        mp = str(Path(tmp) / "m.csv")
+        open(mp, "w", encoding="utf-8").write("所属期,TTM名义EPS,公布日,来源\n2026-09-30,316.8,,x\n2026-06-30,295,2026-09-01,y\n")
+        chk("manual_avail：没填公布日按季末 + 75 天", F.manual_avail(mp) == {"2026-09-30": "2026-12-14", "2026-06-30": "2026-09-01"})
+        m2 = str(Path(tmp) / "l2.csv")
+        open(m2, "w", encoding="utf-8").write("所属期,名义EPS,首次看到,说明,记录时间\n2026-09-30,316.8000,2026-12-15,新季度,x\n")
+        F.update_eps_log([["2026-09-30", "316.8"]], path=m2, today="2026-12-16", avail={"2026-09-30": "2026-12-14"})
+        chk("更正：已按补录日记过的季度改为季末 + 75 天", E.load_eps_log(m2) == {pd.Timestamp("2026-09-30"): pd.Timestamp("2026-12-14")})
 
 
 t_erp_point_in_time()
