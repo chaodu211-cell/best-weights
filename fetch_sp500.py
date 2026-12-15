@@ -369,6 +369,61 @@ def load_manual_eps(path=None):
     return sorted(out.items())
 
 
+EPS_AUTO = os.path.join(BASE, "_EPS自下而上.csv")   # 自下而上推算出的季度（流水线写，格式同手工补录）
+
+
+def _quarter_ends(nom):
+    return sorted(d for d, _ in nom if datetime.strptime(d, "%Y-%m-%d").month % 3 == 0
+                  and (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).day == 1)
+
+
+def _next_qend(d):
+    t = datetime.strptime(d, "%Y-%m-%d") + timedelta(days=95)
+    t = t.replace(day=1) - timedelta(days=1)        # 下一季末（季末 + 95 天所在月的上月末）
+    return t.strftime("%Y-%m-%d")
+
+
+def bottomup_next(nom, today=None, get_fn=None, auto_path=None, cache_dir=None, force=False):
+    """表里最新季末的下一季到了季末 + BU_START_DAYS 天还没有值，就自下而上推算它（eps_bottomup.py）。
+    只在 GitHub 流水线（或 EPS_BU=1）里跑：要抓约 500 个页面。推算出的写进 _EPS自下而上.csv（进 git），
+    可用日按季末 + EPS_LAG_DAYS（与手工补录相同）。返回 (新月表, [新增季末])。"""
+    import eps_bottomup as BU
+    if not force and os.environ.get("GITHUB_ACTIONS") != "true" and os.environ.get("EPS_BU") != "1":
+        return nom, []
+    qs = _quarter_ends(nom)
+    if not qs:
+        return nom, []
+    base = qs[-1]
+    target = _next_qend(base)
+    now = datetime.strptime(today, "%Y-%m-%d") if today else datetime.now()
+    if (now - datetime.strptime(target, "%Y-%m-%d")).days < BU.BU_START_DAYS:
+        return nom, []
+    auto_path = EPS_AUTO if auto_path is None else auto_path
+    cache_dir = os.path.join(RAW, "eps_bu") if cache_dir is None else cache_dir
+    get_fn = get_fn or (lambda u: get(u, pace=False))
+    known = {d: float(v) for d, v in nom if d in qs}
+    try:
+        members = BU.fetch_members(get_fn)
+        if len(members) < 450:
+            print(f"   ! 自下而上：成分股表只解析出 {len(members)} 家，不推算")
+            return nom, []
+        recs = BU.load_recs(members, cache_dir, get_fn, BU.qkey(target), now.strftime("%Y-%m-%d"))
+        print(f"   自下而上对照：{BU.check_against(members, recs, known)}")
+        v, note = BU.estimate(members, recs, base, known[base], target)
+    except Exception as e:
+        print(f"   ! 自下而上推算失败（{type(e).__name__}: {e}）")
+        return nom, []
+    print(f"   自下而上 {target}：{note}")
+    if v is None:
+        return nom, []
+    new = not os.path.exists(auto_path) or os.path.getsize(auto_path) == 0
+    with open(auto_path, "a", encoding="utf-8") as fh:
+        if new:
+            fh.write("所属期,TTM名义EPS,公布日,来源\n")
+        fh.write(f"{target},{v:.4f},,自下而上推算 {now:%Y-%m-%d}（{len(members)} 家成分股季度净利润，权重加总，环比接 {base}）\n")
+    return extend_eps(nom, [(target, v)])
+
+
 def manual_avail(path=None):
     """手工补录季度的可用日 {季末: YYYY-MM-DD}：填了公布日用公布日，没填按季末 + EPS_LAG_DAYS。
     补录是因为抓取失败，不是当时看不到，所以不按补录那天算。"""
@@ -457,6 +512,13 @@ def refresh_eps():
         eps_nom, added = extend_eps(eps_nom, manual)
         if added:
             src += f" + 手工补录 {', '.join(added)}"
+        auto = load_manual_eps(EPS_AUTO)            # 以前推算过的季度（表、手工补录没有的才接上）
+        eps_nom, added = extend_eps(eps_nom, auto)
+        if added:
+            src += f" + 自下而上推算 {', '.join(added)}"
+        eps_nom, added = bottomup_next(eps_nom)
+        if added:
+            src += f" + 自下而上推算（今天新算）{', '.join(added)}"
         with open(os.path.join(RAW, "_sp500_eps_nominal.csv"), "w") as fh:
             fh.write("\n".join(",".join(r) for r in eps_nom) + "\n")
         qs = [d for d, _ in eps_nom if datetime.strptime(d, "%Y-%m-%d").month % 3 == 0
@@ -465,10 +527,10 @@ def refresh_eps():
         age = (datetime.now() - datetime.strptime(lastq, "%Y-%m-%d")).days
         print(f"   名义值（ERP 用）：{src}；最新季末 {lastq}（{age} 天前）")
         if age > EPS_STALE_DAYS:
-            print(f"::warning::EPS 最新季末 {lastq} 已过 {age} 天，下一季度应已公布：multpl 抓不到时，"
+            print(f"::warning::EPS 最新季末 {lastq} 已过 {age} 天，下一季度应已公布：multpl 抓不到、自下而上推算也没出数时，"
                   f"把 S&P「AS REPORTED」12 个月 EPS 填进 {os.path.basename(EPS_MANUAL)}")
         if os.environ.get("GITHUB_ACTIONS") == "true":
-            n = update_eps_log(eps_nom, avail=manual_avail())
+            n = update_eps_log(eps_nom, avail={**manual_avail(EPS_AUTO), **manual_avail()})
             print(f"   发布记录：新增 {n} 行 → {os.path.basename(EPS_LOG)}" if n else "   发布记录：无新季度、无修订")
     else:
         print("   ! 没有任何 EPS 表可用")

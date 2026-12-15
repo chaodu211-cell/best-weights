@@ -805,6 +805,33 @@ def t_eps_manual():
 
 t_eps_manual()
 
+
+def t_eps_bottomup():
+    print("\n[EPS 自下而上推算]")
+    import eps_bottomup as BU
+    import fetch_sp500 as F
+    chk("财报季末归日历季度：苹果 9-26→Q3、零售 10-31→Q3、1-31→Q4", BU.calq("2026-09-26") == (2026, 3)
+        and BU.calq("2026-10-31") == (2026, 3) and BU.calq("2027-01-31") == (2026, 4))
+    dk = ["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31", "2025-09-30"]
+    recs = {"a": {"datekey": dk, "ni": [12, 10, 10, 10, 10], "cur": "USD"},
+            "b": {"datekey": dk, "ni": [5, 5, 5, 5, 5], "cur": "USD"}}
+    members = [("a", "A", 0.5, 1000.0), ("b", "B", 0.5, 400.0)]
+    v, note = BU.estimate(members, recs, "2026-06-30", 100.0, "2026-09-30")
+    exp = 100 * (0.5 * 42 / 1000 + 0.5 * 20 / 400) / (0.5 * 40 / 1000 + 0.5 * 20 / 400)
+    chk("环比推算 = 上季 EPS × 本季/上季加权收益率", v is not None and abs(v - exp) < 1e-9, note)
+    recs["b"] = {"datekey": dk[1:], "ni": [5, 5, 5, 5], "cur": "USD"}
+    v2, note2 = BU.estimate(members, recs, "2026-06-30", 100.0, "2026-09-30")
+    chk("本季覆盖不足不出数", v2 is None and "覆盖不足" in note2, note2)
+    chk("只推相邻一季", BU.estimate(members, recs, "2026-03-31", 100.0, "2026-09-30")[0] is None)
+    chk("下一季末", F._next_qend("2026-09-30") == "2026-12-31" and F._next_qend("2026-12-31") == "2027-03-31")
+    nom = [["2026-06-30", "100"], ["2026-03-31", "98"]]
+    def boom(u): raise AssertionError("不该联网")
+    chk("季末后不满 60 天不推算、不联网", F.bottomup_next(nom, today="2026-11-20", get_fn=boom, force=True) == (nom, []))
+    chk("本地运行（非流水线、未设 EPS_BU）不推算", F.bottomup_next(nom, today="2027-01-20", get_fn=boom) == (nom, []))
+
+
+t_eps_bottomup()
+
 # 退出码：任一 chk 失败即非零。CI 靠这个判定成败——
 # 没有它的话，脚本打印一堆 FAIL 仍然 exit 0，workflow 会一路绿灯放行。
 if not ok:
