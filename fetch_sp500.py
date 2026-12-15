@@ -288,11 +288,12 @@ EPS_LOG = os.path.join(BASE, "_EPS发布记录.csv")
 EPS_LOG_COLS = ["所属期", "名义EPS", "首次看到", "说明", "记录时间"]
 
 
-def update_eps_log(nom, path=EPS_LOG, today=None):
+def update_eps_log(nom, path=None, today=None):
     """记下每个季末 TTM 第一次出现在 multpl 表里的日期（engine.erp_point_in_time 据此判断当时能否看到），
     以及之后的修订。只追加、不改写；只由 GitHub 流水线写（单一写入方），本地运行只读。
     第一次建档时表里已有的季度「首次看到」留空——发布时间未知，引擎按季末 + EPS_LAG_DAYS 估计。
     修订行「首次看到」也留空，不改变可用日。返回新增行数。"""
+    path = EPS_LOG if path is None else path
     q = []
     for d, v in nom:
         t = datetime.strptime(d, "%Y-%m-%d")
@@ -329,6 +330,113 @@ def update_eps_log(nom, path=EPS_LOG, today=None):
                 fh.write(",".join(EPS_LOG_COLS) + "\n")
             fh.write("".join(",".join(r) + "\n" for r in new))
     return len(new)
+
+
+EPS_MANUAL = os.path.join(BASE, "_EPS手工补录.csv")
+EPS_STALE_DAYS = 135   # 最新季末距今超过这么多天还没有下一季（正常 ≤ 90 天公布）就告警
+
+
+def load_manual_eps(path=None):
+    """_EPS手工补录.csv → [(季末 YYYY-MM-DD, 名义 TTM EPS)]，按日期升序。
+    列：所属期（季末日期）、TTM名义EPS（S&P「AS REPORTED」12 个月合计）、公布日、来源。空文件或缺失返回 []。"""
+    path = EPS_MANUAL if path is None else path
+    if not os.path.exists(path):
+        return []
+    import csv
+    out = {}
+    with open(path, encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            try:
+                t = datetime.strptime(r["所属期"].strip(), "%Y-%m-%d")
+                v = float(r["TTM名义EPS"])
+            except (KeyError, ValueError, AttributeError):
+                continue
+            if t.month % 3 == 0 and (t + timedelta(days=1)).day == 1 and v > 0:
+                out[t.strftime("%Y-%m-%d")] = v
+    return sorted(out.items())
+
+
+def extend_eps(nom, manual):
+    """在月表（新到旧 [[日期, 值]]）最后一个季末之后接上手工补录的季度，季中月份按两个季末直线插值（与 multpl 的做法相同）。
+    最后一个季末之后若还有零散月份行，先去掉（它们不是公布值）。只补更新的季度，表里已有的季度不改。
+    → (新表 新到旧, 补上的季末列表)"""
+    rows = sorted(((d, float(v)) for d, v in nom), key=lambda r: r[0])
+    isq = lambda d: (lambda t: t.month % 3 == 0 and (t + timedelta(days=1)).day == 1)(datetime.strptime(d, "%Y-%m-%d"))
+    qs = [r for r in rows if isq(r[0])]
+    if not qs:
+        return nom, []
+    last_d, last_v = qs[-1]
+    rows = [r for r in rows if r[0] <= last_d]
+    added = []
+    for d, v in manual:
+        if d <= last_d:
+            continue
+        t0, t1 = datetime.strptime(last_d, "%Y-%m-%d"), datetime.strptime(d, "%Y-%m-%d")
+        months = (t1.year - t0.year) * 12 + t1.month - t0.month
+        for k in range(1, months + 1):
+            y, m = divmod(t0.month - 1 + k, 12)
+            nxt = datetime(t0.year + y, m + 1, 1)
+            me = (nxt.replace(day=28) + timedelta(days=4))
+            me = me - timedelta(days=me.day)          # 当月最后一天
+            rows.append((me.strftime("%Y-%m-%d"), last_v + (v - last_v) * k / months))
+        added.append(d)
+        last_d, last_v = d, v
+    return [[d, f"{v:.4f}"] for d, v in sorted(rows, reverse=True)], added
+
+
+def read_eps_nominal():
+    """raw/ 里已有的名义月表（新到旧）；没有返回 []。"""
+    p = os.path.join(RAW, "_sp500_eps_nominal.csv")
+    if not os.path.exists(p):
+        return []
+    with open(p) as fh:
+        return [ln.strip().split(",")[:2] for ln in fh if ln.count(",") >= 1]
+
+
+def refresh_eps():
+    """③ 取标普500 TTM 每股收益，写 raw/_sp500_eps_nominal.csv；流水线里同时更新 _EPS发布记录.csv。"""
+    print("③ 取标普500 TTM 每股收益…")
+    # multpl 优先；它连不上时沿用 raw/ 里的旧表，再用 _EPS手工补录.csv 接上之后公布的季度（2026-12-15 起：
+    # multpl 自 2026-11-24 拒绝 GitHub Actions 的连接，S&P 官网的 EPS 表对脚本下载触发安全拦截，
+    # Shiller 数据的 GitHub 镜像 2025-07 起与 multpl 差一个季度，都不能自动替代）
+    eps_nom, src = None, ""
+    try:
+        eps, eps_nom, note = fetch_eps()
+        with open(os.path.join(RAW, "_sp500_eps.csv"), "w") as fh:
+            fh.write("\n".join(",".join(r) for r in eps) + "\n")
+        print(f"   {len(eps)} 个月  {eps[-1][0]} → {eps[0][0]}")
+        if eps_nom:
+            src = f"multpl（{note}）"
+        else:
+            print(f"   ! {note}，沿用已有 _sp500_eps_nominal.csv")
+    except Exception as e:
+        print(f"   ! multpl 失败（{e}），沿用已有 _sp500_eps_nominal.csv")
+    if not eps_nom:
+        eps_nom, src = read_eps_nominal(), "raw/ 旧表"
+    if eps_nom:
+        manual = load_manual_eps()
+        have = {d: float(v) for d, v in eps_nom}
+        for d, v in manual:            # 两边都有的季度：只对照，不覆盖
+            if d in have and abs(v / have[d] - 1) > 0.005:
+                print(f"   ! 手工补录 {d} = {v:.2f} 与表里 {have[d]:.2f} 相差 {v / have[d] - 1:+.1%}，以表为准")
+        eps_nom, added = extend_eps(eps_nom, manual)
+        if added:
+            src += f" + 手工补录 {', '.join(added)}"
+        with open(os.path.join(RAW, "_sp500_eps_nominal.csv"), "w") as fh:
+            fh.write("\n".join(",".join(r) for r in eps_nom) + "\n")
+        qs = [d for d, _ in eps_nom if datetime.strptime(d, "%Y-%m-%d").month % 3 == 0
+              and (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).day == 1]
+        lastq = max(qs) if qs else eps_nom[0][0]
+        age = (datetime.now() - datetime.strptime(lastq, "%Y-%m-%d")).days
+        print(f"   名义值（ERP 用）：{src}；最新季末 {lastq}（{age} 天前）")
+        if age > EPS_STALE_DAYS:
+            print(f"::warning::EPS 最新季末 {lastq} 已过 {age} 天，下一季度应已公布：multpl 抓不到时，"
+                  f"把 S&P「AS REPORTED」12 个月 EPS 填进 {os.path.basename(EPS_MANUAL)}")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            n = update_eps_log(eps_nom)
+            print(f"   发布记录：新增 {n} 行 → {os.path.basename(EPS_LOG)}" if n else "   发布记录：无新季度、无修订")
+    else:
+        print("   ! 没有任何 EPS 表可用")
 
 
 def fetch_eps():
@@ -480,23 +588,7 @@ def main():
     json.dump({"cutoff": CUTOFF, "failed": sorted(s for s, _ in fail), "stale": stale, "moved": MOVED},
               open(os.path.join(RAW, "_fetch_report.json"), "w"), ensure_ascii=False)
 
-    print("③ 取标普500 TTM 每股收益…")
-    try:
-        eps, eps_nom, note = fetch_eps()
-        with open(os.path.join(RAW, "_sp500_eps.csv"), "w") as fh:
-            fh.write("\n".join(",".join(r) for r in eps) + "\n")
-        print(f"   {len(eps)} 个月  {eps[-1][0]} → {eps[0][0]}")
-        if eps_nom:
-            with open(os.path.join(RAW, "_sp500_eps_nominal.csv"), "w") as fh:
-                fh.write("\n".join(",".join(r) for r in eps_nom) + "\n")
-            print(f"   名义值（ERP 用）：{note}")
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                n = update_eps_log(eps_nom)
-                print(f"   发布记录：新增 {n} 行 → {os.path.basename(EPS_LOG)}" if n else "   发布记录：无新季度、无修订")
-        else:
-            print(f"   ! {note}，沿用已有 _sp500_eps_nominal.csv")
-    except Exception as e:
-        print(f"   ! 失败（{e}），沿用已有 _sp500_eps.csv 与 _sp500_eps_nominal.csv")
+    refresh_eps()
 
     lens = sorted(n for _, n in ok)
     tag = f"（增量，其中 {fulls} 只因复权重算或本地过短走了全量）" if inc else "（全量）"

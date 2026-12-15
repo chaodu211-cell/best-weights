@@ -767,6 +767,31 @@ def t_erp_point_in_time():
 
 t_erp_point_in_time()
 
+
+def t_eps_manual():
+    """multpl 抓不到时，用 _EPS手工补录.csv 接上新季度（2026-12-15）。"""
+    print("EPS 手工补录")
+    import tempfile, fetch_sp500 as F
+    from pathlib import Path
+    nom = [["2026-07-31", "300"], ["2026-06-30", "295.4"], ["2026-05-31", "284.1"], ["2026-03-31", "261.7"]]
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "m.csv"
+        p.write_text("所属期,TTM名义EPS,公布日,来源\n2026-09-30,310,2026-12-10,S&P\n2026-06-30,999,,\n"
+                     "2026-08-31,5,,\nbad,1,,\n2026-12-31,316,,\n", encoding="utf-8")
+        m = F.load_manual_eps(str(p))
+        chk("只读季末行、跳过坏行", m == [("2026-06-30", 999.0), ("2026-09-30", 310.0), ("2026-12-31", 316.0)], str(m))
+        out, added = F.extend_eps(nom, m)
+        d = {k: float(v) for k, v in out}
+        chk("已有季度不覆盖", d["2026-06-30"] == 295.4)
+        chk("季末之后的零散月份去掉、按两季末插值", "2026-07-31" in d and abs(d["2026-07-31"] - (295.4 + (310 - 295.4) / 3)) < 1e-3
+            and abs(d["2026-08-31"] - (295.4 + 2 * (310 - 295.4) / 3)) < 1e-3, str(sorted(d.items())[-7:]))
+        chk("补上两个季度、表仍新到旧", added == ["2026-09-30", "2026-12-31"] and out[0][0] == "2026-12-31"
+            and d["2026-11-30"] > d["2026-10-31"] > 310)
+        chk("没有补录时原样返回", F.extend_eps(nom, [])[1] == [])
+
+
+t_eps_manual()
+
 # 退出码：任一 chk 失败即非零。CI 靠这个判定成败——
 # 没有它的话，脚本打印一堆 FAIL 仍然 exit 0，workflow 会一路绿灯放行。
 if not ok:
