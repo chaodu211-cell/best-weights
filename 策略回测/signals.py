@@ -57,7 +57,7 @@ def long():
         _, adjf, _, _ = E.compose(fast, dirs, fast=True)
         if lev_raw is not None:
             adjf = A.blue_lev_splice(adjf, dirs, lev_raw["ratio_daily"], fast=True)
-        bt = A.blue_temperature(adjf, judge=True)
+        bt = A.blue_temperature(adjf, judge=True, erp_w=rawdf.get("_erp_w"))
         if bt is None:
             raise ValueError("长面板蓝点温度算不出来，检查因子输入")
         vix = E.load_vix(idx)

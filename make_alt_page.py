@@ -339,8 +339,11 @@ def retest_payload(close, V, dates, A, snap=None, production=True):
 SNAP_CSV = os.path.join(BASE, "_信号快照.csv")
 SNAP_FLAGS = (("实心红点", "hot", "red"), ("空心红点", "hot_ad", "red_ad"), ("实心蓝点", "cold", "blue"),
               ("空心蓝点", "cold_soft", "blue_soft"), ("黄点", "tdc", "yellow"))   # 列名 / 页面旗标 / live.py 信号名
+# 2026-12-15 起在末尾追加 ERP 分项（旧行留空）：ERP 值、反向分位、盈利同比权重 W、当天用到的 EPS 所属季末与数值。
+# 以后复核蓝点不必再反推当时的盈利版本。所属期与 EPS 只在「当日」行写（补记行是今天重算的，不代表当时）。
+SNAP_ERP_COLS = ["ERP", "ERP反向分位", "ERP权重W", "EPS所属期", "EPS"]
 SNAP_COLS = (["日期", "来源", "红点温度", "红点门槛", "自适应门槛"] + [c for c, _, _ in SNAP_FLAGS]
-             + ["蓝点温度", "TDC", "VIX", "策略状态", "策略持仓", "记录时间", "代码版本"])
+             + ["蓝点温度", "TDC", "VIX", "策略状态", "策略持仓", "记录时间", "代码版本"] + SNAP_ERP_COLS)
 
 
 def snap_load():
@@ -372,6 +375,7 @@ def snap_append(d, s):
     flag = lambda key, i: ("" if F.get(key) is None else int(bool(F[key][i])))
     now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
     sha = os.environ.get("GITHUB_SHA", "")[:7]
+    ee = d.get("erp_eps") or {}
     rows = []
     for i in new_i:
         today = (i == len(dates) - 1)
@@ -380,9 +384,19 @@ def snap_append(d, s):
                     + [flag(k, i) for _, k, _ in SNAP_FLAGS]
                     + [at("temperature_fast", i), at("tdc", i), at("vix", i),
                        "", "",  # 保留历史CSV的两列位置；取消持仓功能后不再写入
-                       now, sha])
+                       now, sha]
+                    + [at("erp_raw", i), at("erp_rank", i), at("erp_w", i),
+                       ee.get("period", "") if today else "", ee.get("eps", "") if today else ""])
     if s is None and not os.path.exists(SNAP_CSV):
         pd.DataFrame(columns=SNAP_COLS).to_csv(SNAP_CSV, index=False, encoding="utf-8")
+    else:
+        # 旧文件没有新列：补空列、按 SNAP_COLS 重排后重写一次表头（已记的内容不动）
+        old = pd.read_csv(SNAP_CSV, dtype=str, keep_default_na=False)
+        if list(old.columns) != SNAP_COLS:
+            for c in SNAP_COLS:
+                if c not in old.columns:
+                    old[c] = ""
+            old[SNAP_COLS].to_csv(SNAP_CSV, index=False, encoding="utf-8")
     pd.DataFrame(rows, columns=SNAP_COLS).to_csv(SNAP_CSV, mode="a", header=False, index=False, encoding="utf-8")
     return len(rows)
 
@@ -489,7 +503,7 @@ def patch(d, E, A, log=False):
     d["alerts"]["rules"] = [r for r in d["alerts"]["rules"] if r["key"] != "crowd"]
 
     # —— 蓝点也换权重（BLUE_W），闸门 VIX >= VIX_COLD 不动 ——
-    bt_fast = A.blue_temperature(adjf, judge=True)        # 判定用：当日未平滑口径，ERP 封顶 BLUE_ERP_CAP
+    bt_fast = A.blue_temperature(adjf, judge=True, erp_w=rawdf.get("_erp_w"))   # 判定用：当日未平滑口径，ERP 封顶并按盈利同比打折
     bt_show = A.blue_temperature(adj_blue, judge=False)   # 展示用：平滑口径，不封顶
     if bt_fast is None or bt_show is None:
         sys.exit("蓝点温度算不出来：BLUE_W 里的分项缺失")
@@ -509,6 +523,13 @@ def patch(d, E, A, log=False):
     d["regime"] = E.regime(d["temperature"])
     d["blue_weights"] = dict(A.BLUE_W)
     d["blue_threshold"] = A.BLUE_TH
+    # ERP 分项逐日留底（2026-12-15 起写进信号快照）：当天可见盈利算的 ERP、反向分位、盈利同比权重 W、用到的季末
+    d["series"]["erp_raw"] = [num(v, 3) for v in rawdf["erp"].reindex(dates).values]
+    d["series"]["erp_rank"] = ser(adjf["erp"])
+    if "_erp_w" in rawdf.columns:
+        d["series"]["erp_w"] = [num(v, 3) for v in rawdf["_erp_w"].reindex(dates).values]
+    if meta.get("erp_eps"):
+        d["erp_eps"] = meta["erp_eps"]
 
     # —— 趋势下跌预警（黄点）：与红/蓝点并列的第三种信号，计算核心在 tdc_signal.py ——
     try:
@@ -620,8 +641,11 @@ def patch(d, E, A, log=False):
                 f"{'当日成立即触发' if E.PERSIST_COLD <= 1 else f'连续 {E.PERSIST_COLD} 个交易日'}。<br>"
                 f"<b>蓝点温度</b> = (" + " + ".join(f"{A.BLUE_LABELS[k]}分位" for k in A.BLUE_W) + f") ÷ {len(A.BLUE_W)}，"
                 f"其中 ERP 分位取 100 − 分位（估值越贵越热），高于 {A.BLUE_ERP_CAP:g} 记 {A.BLUE_ERP_CAP:g}（只计便宜一侧）；"
+                f"当时已公布的 TTM EPS 同比下滑时，便宜一侧的加分按 W = clip(1 + 同比 ÷ {E.ERP_TTM_SCALE:g}, 0, 1) 打折"
+                f"（盈利在下滑时，滞后的 E 让 E/P 高估便宜程度）；"
                 f"杠杆多空比取当日值（不平滑），各项为过去 {E.WINDOW} 个交易日的滚动分位。<br>"
                 f"ERP = 标普500 名义 TTM 每股收益 ÷ 标普500 点位（SPY 未复权收盘 × 10）− 10 年期美债收益率；"
+                f"历史上每天只用当时已公布的季度盈利（有发布记录按记录，否则按季末后 {E.EPS_LAG_DAYS} 天），分位按当天可见的版本重算；"
                 f"站上MA20占比 = 收盘价在 20 日均线之上的成分股比例。<br>"
                 f"VIX 只作闸门，不进温度。实际利率重估期内画成空心蓝点。")
         elif r["key"] == "cold_soft":

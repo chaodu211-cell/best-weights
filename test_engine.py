@@ -712,6 +712,61 @@ def t_threshold_precision():
 
 t_threshold_precision()
 
+
+def t_erp_point_in_time():
+    """ERP 按当时可见的盈利重建（2026-12-15）：季度从可用日起才可见、窗口按当天版本重算、W 打折、发布记录。"""
+    print("ERP 发布时间口径")
+    import tempfile, alt_engine as A, fetch_sp500 as F
+    from pathlib import Path
+    idx = pd.bdate_range("2019-01-01", "2021-12-31")
+    months = pd.date_range("2017-01-31", "2021-12-31", freq="ME")
+    eps = pd.Series(np.linspace(100, 160, len(months)), index=months)
+    eps[eps.index >= "2020-01-31"] = np.linspace(150, 90, (eps.index >= "2020-01-31").sum())   # 2020 起盈利下滑
+    spx = pd.Series(3000.0, index=idx) * (1 + 0.1 * np.sin(np.arange(len(idx)) / 40))
+    y = pd.Series(2.0, index=idx)
+    r = E.erp_point_in_time(idx, eps, spx, y, log={}, lag=75)
+    q = pd.Timestamp("2020-03-31")
+    chk("季末 + 75 天以前看不到该季度", r.loc[:q + pd.Timedelta(days=74), "period"].max() < q)
+    chk("季末 + 75 天起可见", r.loc[q + pd.Timedelta(days=75):"2020-07-01", "period"].min() == q)
+    d = pd.Timestamp("2020-05-15")
+    vis = r.loc[d, "period"]
+    chk("当天只用可见季末的值，之后持平", abs(r.loc[d, "eps"] - eps[vis]) < 1e-12)
+    # 独立实现：用当天可见的表重算整个 252 日窗口
+    i = idx.get_loc(d)
+    sub = idx[i - 251:i + 1]
+    ev = eps[eps.index <= vis]
+    e = ev.reindex(sub.union(ev.index)).ffill().reindex(sub)
+    w = (e / spx[sub] * 100 - y[sub]).to_numpy()
+    ref = ((w < w[-1]).sum() + 0.5 * (w == w[-1]).sum()) / 252 * 100
+    chk("分位按当天版本重算窗口", abs(r.loc[d, "pct"] - ref) < 1e-9, f"{r.loc[d, 'pct']:.3f} vs {ref:.3f}")
+    g = eps[vis] / eps[vis - pd.DateOffset(years=1) + pd.offsets.MonthEnd(0)] - 1
+    chk("W = clip(1 + g/0.20, 0, 1)", abs(r.loc[d, "w"] - np.clip(1 + g / 0.2, 0, 1)) < 1e-12, f"g={g:.3f}")
+    chk("盈利增长时 W = 1", r.loc["2019-06-03", "w"] == 1.0)
+    log = {q: pd.Timestamp("2020-04-20")}
+    r2 = E.erp_point_in_time(idx, eps, spx, y, log=log, lag=75)
+    chk("有发布记录时按记录的首次看到日", r2.loc["2020-04-20", "period"] == q and r2.loc["2020-04-17", "period"] < q)
+    erp = pd.Series([10.0, 40.0, 70.0, 30.0])
+    wser = pd.Series([1.0, 0.5, 0.0, np.nan])
+    got = A.blue_erp_judge(erp, wser).tolist()
+    chk("blue_erp_judge：封顶 50 后按 W 打折，W 缺失按 1", np.allclose(got, [10.0, 45.0, 50.0, 30.0]), str(got))
+    chk("blue_erp_judge：不传 W 即旧口径", np.allclose(A.blue_erp_judge(erp).tolist(), [10, 40, 50, 30]))
+    with tempfile.TemporaryDirectory() as tmp:
+        p = str(Path(tmp) / "log.csv")
+        nom = [["2020-06-30", "100"], ["2020-05-31", "99"], ["2020-03-31", "98"]]
+        n1 = F.update_eps_log(nom, path=p, today="2020-09-01")
+        t = pd.read_csv(p, dtype=str).fillna("")
+        chk("建档：只记季末行，首次看到留空", n1 == 2 and (t["首次看到"] == "").all(), str(t.values.tolist()))
+        n2 = F.update_eps_log([["2020-09-30", "101"]] + nom, path=p, today="2020-11-20")
+        n3 = F.update_eps_log([["2020-09-30", "105"]] + nom, path=p, today="2020-11-27")
+        t = pd.read_csv(p, dtype=str).fillna("")
+        chk("新季度记首次看到日；修订另起一行、不改首次看到", n2 == 1 and n3 == 1
+            and t.iloc[2]["首次看到"] == "2020-11-20" and t.iloc[3]["首次看到"] == "" and "修订" in t.iloc[3]["说明"])
+        chk("引擎读发布记录：修订行不改可用日", E.load_eps_log(p) == {pd.Timestamp("2020-09-30"): pd.Timestamp("2020-11-20")})
+        chk("同一天重跑不重复追加", F.update_eps_log([["2020-09-30", "105"]] + nom, path=p, today="2020-11-27") == 0)
+
+
+t_erp_point_in_time()
+
 # 退出码：任一 chk 失败即非零。CI 靠这个判定成败——
 # 没有它的话，脚本打印一堆 FAIL 仍然 exit 0，workflow 会一路绿灯放行。
 if not ok:

@@ -471,10 +471,20 @@ def build_indicators():
             raw[f"_lev_{k}"] = v
 
     # --- 6. 风险溢价 ERP ---
-    got = build_erp(idx, spy)
+    pit = build_erp(idx, spy, detail=True)
+    got = None if pit is None else (pit["erp"], pit["ep"])
     if got is not None:
         erp, epy = got
         raw["erp"] = erp
+        # 下划线列 compose() 不当分项：_erp_pct 是按当天可见版本重算窗口的分位（compose 用它代替对 erp 直接滚动），
+        # _erp_w 是蓝点 ERP 加分权重，_eps_ttm 是当天用到的 TTM
+        raw["_erp_pct"] = pit["pct"]
+        raw["_erp_w"] = pit["w"]
+        raw["_eps_ttm"] = pit["eps"]
+        last = pit["period"].dropna()
+        if len(last):
+            meta["erp_eps"] = {"period": f"{last.iloc[-1]:%Y-%m-%d}", "eps": round(float(pit["eps"].iloc[-1]), 2),
+                               "w": round(float(pit["w"].iloc[-1]), 3), "lag_days": EPS_LAG_DAYS}
         if ERP_MODE in ("blend", "ep"):
             raw["_ep"] = epy          # 供 compose 合成用，不进入六项均值
         meta["erp"] = {
@@ -547,13 +557,94 @@ def load_shares():
 SPY_RAW_BACKFILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hist", "SPY_rawclose_2004-2016.csv")
 
 
-def build_erp(idx, spy):
-    """ERP = E/P − 10Y。EPS 用标普500 名义 TTM 每股收益（月频，前向填充），指数用 SPY 未复权收盘 × 10。
+# —— ERP 的盈利时间口径（2026-12-15 起按"当时已公布"重建）——
+# multpl 的月表在季度值公布之前不出这个季度的三个月；公布后三个月一起入表，季中月份是两个季末值之间的直线插值
+# （162 个季中月里 158 个落在直线上）。所以今天的表里，过去每个季中月份的值都是"事后"写进去的；
+# 旧做法把今天的整张表按行日期前向填充，等于让 2008-10 就知道 2009-03 才公布的盈利崩塌。
+# 现做法：每个季度从"可用日"起才可见。可用日 = _EPS发布记录.csv 里流水线实际第一次看到它的日期；
+# 没有记录（建档以前的季度）按季末 + EPS_LAG_DAYS 天估计。
+#   · 某天的 ERP 只用当天已可见的最后一个季末及其以前的月份行（季度内的插值此时已可算），之后保持平值——和线上当天抓到的表一致。
+#   · 252 日分位按当天可见的那张表把整个窗口重算一遍，和线上每天从头重算的做法一致（不是拿各天当时的 ERP 拼起来排名）。
+# EPS_LAG_DAYS：页面存档里 2026 Q2 季末后第 80 天已入表、Q3 第 47 天还没有，取两者之间的 75。
+# 45/60/75 天结论相同，90 天以上会丢掉 2026-03-27/30 两个蓝点（见 111 仓库复核与 权重改动记录.md）。
+EPS_LAG_DAYS = 75
+EPS_LOG = os.path.join(BASE, "_EPS发布记录.csv")
+# 蓝点里 ERP 的"便宜"加分按当时已公布 TTM EPS 的同比 g 打折：W = clip(1 + g / ERP_TTM_SCALE, 0, 1)。
+# 盈利在下滑时，滞后的 E 偏高，E/P 会高估便宜程度；g ≤ −20% 时加分归零（ERP 记中性 50），g ≥ 0 全额。
+ERP_TTM_SCALE = 0.20
+
+
+def eps_quarter_rows(eps):
+    """月表里的季末行（3/6/9/12 月最后一天）。"""
+    m = eps.index
+    return eps[(m.month % 3 == 0) & m.is_month_end]
+
+
+def load_eps_log(path=None):
+    """_EPS发布记录.csv → {季末日期: 首次看到日期}。首次看到为空（建档前已在表中、修订行）的不算。"""
+    path = EPS_LOG if path is None else path
+    if not os.path.exists(path):
+        return {}
+    t = pd.read_csv(path, dtype=str).fillna("")
+    out = {}
+    for p, f in zip(t.get("所属期", []), t.get("首次看到", [])):
+        p, f = pd.to_datetime(p, errors="coerce"), pd.to_datetime(f, errors="coerce")
+        if pd.notna(p) and pd.notna(f):
+            out[p] = min(out.get(p, f), f)
+    return out
+
+
+def erp_point_in_time(idx, eps, spx, y_d, log=None, lag=EPS_LAG_DAYS, scale=ERP_TTM_SCALE):
+    """按当时可见的盈利重建 ERP。eps：月度名义 TTM（日期索引）；spx、y_d：已对齐 idx。
+    返回 DataFrame(erp, ep, pct, w, eps, period)：
+      erp/ep  当天可见盈利算的 ERP、E/P（%）
+      pct     当天可见的整张表重算的 252 日滚动分位（未反向）
+      w       蓝点 ERP 加分权重（见 ERP_TTM_SCALE）；算不出同比时记 1（现状），不回填
+      eps/period  当天用到的 TTM 与它所属的季末"""
+    log = load_eps_log() if log is None else log
+    q = eps_quarter_rows(eps)
+    avail = pd.Series([log.get(d, d + pd.Timedelta(days=lag)) for d in q.index], index=q.index)
+    # 每天可见的最后一个季末（季末按先后覆盖，可用日不单调时取可见季末里最新的那个）
+    last = np.full(len(idx), np.datetime64("NaT"), dtype="datetime64[ns]")
+    dv = idx.values
+    for d, a in avail.items():
+        last[dv >= np.datetime64(a)] = np.datetime64(d)
+    last = pd.Series(last, index=idx)
+    out = pd.DataFrame(index=idx, columns=["erp", "ep", "pct", "w", "eps"], dtype=float)
+    out["period"] = last
+    pos = pd.Series(np.arange(len(idx)), index=idx)
+    for Q, days in last.dropna().groupby(last.dropna()).groups.items():
+        ii = pos[days].to_numpy()
+        lo, hi = max(0, ii.min() - WINDOW + 1), ii.max() + 1
+        sub = idx[lo:hi]
+        ev = eps[eps.index <= Q]
+        e = ev.reindex(sub.union(ev.index)).ffill().reindex(sub)
+        ep = e / spx.iloc[lo:hi] * 100.0
+        r = ep - y_d.iloc[lo:hi]
+        p = rolling_pct(r)
+        k = ii - lo
+        out.iloc[ii, out.columns.get_loc("erp")] = r.to_numpy()[k]
+        out.iloc[ii, out.columns.get_loc("ep")] = ep.to_numpy()[k]
+        out.iloc[ii, out.columns.get_loc("pct")] = p.to_numpy()[k]
+        out.iloc[ii, out.columns.get_loc("eps")] = e.to_numpy()[k]
+    # 同比：可见季末的 TTM ÷ 一年前同季末的 TTM − 1（都取今天表里的值）
+    prev = {d: (d - pd.DateOffset(years=1)) + pd.offsets.MonthEnd(0) for d in q.index}
+    g = pd.Series({d: (q[d] / q[prev[d]] - 1) if prev[d] in q.index and q[prev[d]] > 0 else np.nan
+                   for d in q.index}, dtype=float)
+    gd = last.map(g)
+    out["w"] = np.clip(1.0 + gd / scale, 0.0, 1.0).fillna(1.0)
+    return out
+
+
+def build_erp(idx, spy, detail=False):
+    """ERP = E/P − 10Y。EPS 用标普500 名义 TTM 每股收益（月频），指数用 SPY 未复权收盘 × 10。
 
     2026-10-09 修正两处口径（此前与 us2 原版相同）：
       · multpl 给的是「按最新一个月 CPI 折算的实际 EPS」，拿去除名义价格，越早的 E/P 越被抬高（2017 年的 ERP 平均偏高约 2.4 个百分点）。
         现读 fetch_sp500.py 按 CPI-U 换回的名义值 _sp500_eps_nominal.csv；缺这个文件时退回实际 EPS 并提示。
       · 价格原先用复权收盘，历史价格被分红调低，同样抬高了早年的 E/P。现用未复权收盘，2016-09-16 以前见 SPY_RAW_BACKFILL。
+    2026-12-15：盈利改按当时可见的版本（erp_point_in_time），不再把今天的表整张前向填充。
+    detail=True 时返回 erp_point_in_time 的整张表。
     """
     eps_p = os.path.join(RAW, "_sp500_eps_nominal.csv")
     if not os.path.exists(eps_p):
@@ -571,7 +662,6 @@ def build_erp(idx, spy):
     y = y[pd.to_numeric(y["y"], errors="coerce").notna()]
     y = y.drop_duplicates("date").sort_values("date").set_index("date")["y"].astype(float)
 
-    eps_d = eps.reindex(idx.union(eps.index)).ffill().reindex(idx)
     y_d = y.reindex(idx.union(y.index)).ffill().reindex(idx)
     # SPY 未复权收盘 ≈ 标普500 / 10（2004 年以来两者之比均值 1.0002、标准差 0.25%）
     px = spy["rawclose"].reindex(idx)
@@ -582,8 +672,18 @@ def build_erp(idx, spy):
     else:
         print(f"  ! 缺 {os.path.relpath(SPY_RAW_BACKFILL)}，2016-09-16 以前的 ERP 用的是缩放过的价格")
     spx = px * 10.0
-    ep = eps_d / spx * 100.0          # 盈利收益率 %
-    return ep - y_d, ep                # (ERP %, E/P %)
+    if eps_quarter_rows(eps).empty:
+        # 月表的日期格式变了、认不出季末行：退回整张表前向填充（有前视），别让整页算不出来
+        print("  ! EPS 月表里认不出季末行（3/6/9/12 月最后一天），ERP 退回旧口径：整张表前向填充，含事后插值")
+        eps_d = eps.reindex(idx.union(eps.index)).ffill().reindex(idx)
+        ep = eps_d / spx * 100.0
+        pit = pd.DataFrame({"erp": ep - y_d, "ep": ep, "pct": rolling_pct(ep - y_d), "w": 1.0, "eps": eps_d,
+                            "period": pd.Series(pd.NaT, index=idx)}, index=idx)
+    else:
+        pit = erp_point_in_time(idx, eps, spx, y_d)
+    if detail:
+        return pit
+    return pit["erp"], pit["ep"]
 
 
 # ---------- 合成 ----------
@@ -1039,7 +1139,8 @@ def compose(rawdf, dirseries=None, fast=False):
             p = expanding_pct(rawdf[c])                # 扩张窗口分位
         elif c == "erp":
             # ERP 仍用 252 日滚动（扩张窗口会拿今天的ERP跟零利率年代比，钝化恐慌读数）
-            p = rolling_pct(rawdf[c])
+            # 有按发布时间重算的分位就用它（见 erp_point_in_time），没有才对 erp 直接滚动
+            p = rawdf["_erp_pct"] if (ERP_MODE == "erp" and "_erp_pct" in rawdf.columns) else rolling_pct(rawdf[c])
             if ERP_MODE == "ep" and "_ep" in rawdf.columns:
                 p = rolling_pct(rawdf["_ep"])
             elif ERP_MODE == "blend" and "_ep" in rawdf.columns:

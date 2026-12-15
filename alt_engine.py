@@ -380,16 +380,35 @@ BLUE_LABELS = {"top2": "TOP2行业成交额占比", "ma20": "站上MA20占比",
 # 试过更差的：重估期内不计 ERP（实心不变，修不到 2022-10）、利率急升期不计 ERP（样本外 +1.2/+3.5%）、
 # 只在利率急升期封顶（样本外抓不到 2009）、全程不计 ERP（训练窗 +13.6/+16.2%）、ERP > 50 时弃权（两段都更差）。
 # 只用于判定；页面展示的蓝点温度（平滑口径）不封顶。
+# —— 2026-12-15 复核（111 仓库 Codex 研究 + 独立审计）——
+# 上面这些数字都是在「事后插值的盈利」上测的：multpl 季中月份的值要等季度公布后才写进表，旧引擎把今天的表整张前向填充，
+# 2008-10~2009-02 的 ERP 因此提前"知道"了盈利崩塌、读成"贵"，蓝点没亮。按当时可见的盈利（engine.erp_point_in_time），
+# 同一段 ERP 读成"便宜"，蓝点 2008-07~2009-06 亮 61 天（事后数据 27 天），阶梯在 2009 年 1~3 月顶在 3 倍。
+# 所以判定再加一层：当时已公布 TTM EPS 同比下滑时，便宜加分按 W 打折（engine.ERP_TTM_SCALE，见 blue_erp_judge）。
+# 2009 年中以后它一个蓝点都不改（2015-08/09 降幅小，温度仍够；2020-03 暴跌时已公布的盈利还在增长）。
+# 证据只有 2008 一段、而且是看过之后定的规则——预先登记：下次 W<1 时单独记录被它取消的蓝点之后的走势。
+# 门槛 21.8 与封顶 50 不动。
 BLUE_ERP_CAP = 50.0
 
 
-def blue_temperature(adj_like, judge=True):
-    """按 BLUE_W 合成蓝点温度。传当日口径（adjf）、judge=True 得到判定用的那条（ERP 封顶 BLUE_ERP_CAP），
+def blue_erp_judge(erp, erp_w=None):
+    """判定用的 ERP 分项：先封顶 BLUE_ERP_CAP，再按盈利同比权重 W 把便宜一侧的加分打折：
+    effective = CAP − W × (CAP − min(分位, CAP))。W=1 即旧口径，W=0 记中性。W 缺失按 1（不回填）。"""
+    capped = erp.clip(upper=BLUE_ERP_CAP)
+    if erp_w is None:
+        return capped
+    w = pd.Series(erp_w).reindex(erp.index).astype(float).fillna(1.0).clip(0.0, 1.0)
+    return BLUE_ERP_CAP - w * (BLUE_ERP_CAP - capped)
+
+
+def blue_temperature(adj_like, judge=True, erp_w=None):
+    """按 BLUE_W 合成蓝点温度。传当日口径（adjf）、judge=True 得到判定用的那条（ERP 封顶 BLUE_ERP_CAP，
+    并按 erp_w 打折，见 blue_erp_judge；生产传 rawdf["_erp_w"]），
     传平滑口径（adj）、judge=False 得到页面展示的那条（不封顶）。任一分项缺失则当日无读数。"""
     ks = [k for k in BLUE_W if k in adj_like.columns]
     if len(ks) != len(BLUE_W):
         return None
-    X = pd.concat([adj_like[k].clip(upper=BLUE_ERP_CAP) if (judge and k == "erp") else adj_like[k] for k in ks], axis=1)
+    X = pd.concat([blue_erp_judge(adj_like[k], erp_w) if (judge and k == "erp") else adj_like[k] for k in ks], axis=1)
     w = np.array([BLUE_W[k] for k in ks], dtype=float)
     w = w / w.sum()
     t = pd.Series((X.values * w).sum(axis=1), index=X.index)

@@ -284,6 +284,53 @@ def _multpl_table(html):
     return rows
 
 
+EPS_LOG = os.path.join(BASE, "_EPS发布记录.csv")
+EPS_LOG_COLS = ["所属期", "名义EPS", "首次看到", "说明", "记录时间"]
+
+
+def update_eps_log(nom, path=EPS_LOG, today=None):
+    """记下每个季末 TTM 第一次出现在 multpl 表里的日期（engine.erp_point_in_time 据此判断当时能否看到），
+    以及之后的修订。只追加、不改写；只由 GitHub 流水线写（单一写入方），本地运行只读。
+    第一次建档时表里已有的季度「首次看到」留空——发布时间未知，引擎按季末 + EPS_LAG_DAYS 估计。
+    修订行「首次看到」也留空，不改变可用日。返回新增行数。"""
+    q = []
+    for d, v in nom:
+        t = datetime.strptime(d, "%Y-%m-%d")
+        if t.month % 3 == 0 and (t + timedelta(days=1)).day == 1:
+            q.append((d, float(v)))
+    q.sort()
+    if not q:
+        return 0
+    exists = os.path.exists(path) and os.path.getsize(path) > 0
+    seen = {}
+    if exists:
+        import csv
+        with open(path, encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    seen[r["所属期"]] = float(r["名义EPS"])     # 后面的行（修订）覆盖前面的
+                except (KeyError, ValueError):
+                    pass
+    now = datetime.now(ZoneInfo("America/New_York"))
+    today = today or now.strftime("%Y-%m-%d")
+    stamp = now.strftime("%Y-%m-%d %H:%M")
+    new = []
+    for d, v in q:
+        if d not in seen:
+            if not seen and not exists:
+                new.append([d, f"{v:.4f}", "", "建档时已在表中（发布时间未知）", stamp])
+            else:
+                new.append([d, f"{v:.4f}", today, "新季度", stamp])
+        elif seen[d] and abs(v / seen[d] - 1) > 0.002:
+            new.append([d, f"{v:.4f}", "", f"修订（上次 {seen[d]:.4f}）", stamp])
+    if new:
+        with open(path, "a", encoding="utf-8") as fh:
+            if not exists:
+                fh.write(",".join(EPS_LOG_COLS) + "\n")
+            fh.write("".join(",".join(r) + "\n" for r in new))
+    return len(new)
+
+
 def fetch_eps():
     """multpl 标普500 TTM 每股收益（月频）→ (实际值行, 名义值行, 说明)。
 
@@ -443,6 +490,9 @@ def main():
             with open(os.path.join(RAW, "_sp500_eps_nominal.csv"), "w") as fh:
                 fh.write("\n".join(",".join(r) for r in eps_nom) + "\n")
             print(f"   名义值（ERP 用）：{note}")
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                n = update_eps_log(eps_nom)
+                print(f"   发布记录：新增 {n} 行 → {os.path.basename(EPS_LOG)}" if n else "   发布记录：无新季度、无修订")
         else:
             print(f"   ! {note}，沿用已有 _sp500_eps_nominal.csv")
     except Exception as e:
