@@ -1158,6 +1158,26 @@ function breadthCard(BRD){
   </div>`;
 }
 
+/* vix反转（▲）说明卡（2026-12-18 补）：之前只在纳指图上画三角，下方没有说明 */
+function vixCard(V){
+  const ev = Object.entries(V.events || {}).sort((a, b) => a[0] < b[0] ? -1 : 1);
+  const idx = new Map(D.series.dates.map((d, i) => [d, i])), px = D.series.ndx;
+  const fwd = (d, n) => {const i = idx.get(d);if (i == null || i + n >= px.length || !(px[i] > 0) || !(px[i + n] > 0)) return null;return px[i + n] / px[i] - 1;};
+  const pct = x => x == null ? "—" : (x >= 0 ? "+" : "") + (x * 100).toFixed(1) + "%";
+  const rows = ev.slice().reverse().map(([d, e]) =>
+    `<tr><td>${d}</td><td title="蓝点 ${e.blue_date}">${e.wait}</td><td>${pct(fwd(d, 63))}</td></tr>`).join("");
+  const last = ev[ev.length - 1];
+  return `<div class="acard" id="vix-card">
+    <b><span style="color:${VIX_RELEASE_COLOR};font-size:13px;line-height:1">▲</span>${VIX_RELEASE_NAME}（vix反转）</b>
+    <em><b>触发</b>：VIX 月度期货第 4 月减第 1 月结算价差（S41）转负＝期限结构倒挂；倒挂期间亮过实心蓝点，
+      之后 S41 连续 3 个有效交易日为正，且距最近一个蓝点不超过 126 个交易日，就在纳指图上标 ▲。每轮倒挂最多标一次。<br>
+      它说的是恐慌在期货曲线上已经退潮，是蓝点之后的确认，不单独用于见顶；不影响红点、蓝点、黄点。</em>
+    <u>历史 ${ev.length} 次${last ? `<br>最近 ${last[0]}（蓝点 ${last[1].blue_date}，隔 ${last[1].wait} 个交易日）` : ""}${V.through ? `<br>结算价截至 ${V.through}` : ""}</u>
+    <details><summary>历史各次（${ev.length}）</summary><div class="vtabwrap"><table class="vtab"><thead><tr><th>标记日</th><th>距蓝点</th><th>之后63日</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <p>「距蓝点」是距对应实心蓝点的交易日数（悬停可见蓝点日期）；「之后63日」是标记日收盘到其后第 63 个交易日收盘的纳指涨跌，只作描述，不是检验。</p></details>
+  </div>`;
+}
+
 $("alegend").innerHTML = AL.rules.map(r => {
   const f = AL.flags[r.key] || [], segs = segments(f), last = segs[segs.length-1];
   const cls = r.mark === "box" ? "mk box" : r.mark === "line" ? "mk line"
@@ -1170,7 +1190,8 @@ $("alegend").innerHTML = AL.rules.map(r => {
     <em>${r.desc}</em>
     <u>${AL.counts[r.key] || 0} 个交易日 · ${segs.length} 段${
       last ? `<br>最近 ${D.series.dates[last[0]]}${last[1] > last[0] ? " → " + D.series.dates[last[1]] : ""}` : ""}</u>
-  </div>` + (r.key === "hot_ad" && RETEST ? retestCard(RETEST) : "");
+  </div>` + (r.key === "hot_ad" && RETEST ? retestCard(RETEST) : "")
+          + (r.key === "cold" && VIX_RELEASE ? vixCard(VIX_RELEASE) : "");
 }).join("") + (BREADTH ? breadthCard(BREADTH) : "");
 
 /* ---- legend ---- */
