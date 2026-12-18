@@ -214,7 +214,10 @@ jobs:
           git diff --cached --quiet -- "_红点预登记.csv" || MSG="$MSG；预先登记：新增红点事件"
           git diff --cached --quiet -- "_漏报预登记.csv" || MSG="$MSG；漏报登记：新增下跌顶"
           git diff --cached --quiet -- "_二次顶预登记.csv" || MSG="$MSG；二次顶登记：新增进入或触发"
-          git diff --cached --quiet -- "_宽度背离预登记.csv" || MSG="$MSG；宽度背离登记：新增一段"
+          # 首次运行只建表头，不算新增一段；只在数据行变多时写
+          BR_OLD=$(git show HEAD:"_宽度背离预登记.csv" 2>/dev/null | tail -n +2 | grep -c . || true)
+          BR_NEW=$([ -e "_宽度背离预登记.csv" ] && tail -n +2 "_宽度背离预登记.csv" | grep -c . || true)
+          [ "${BR_NEW:-0}" -gt "${BR_OLD:-0}" ] && MSG="$MSG；宽度背离登记：新增一段"
           git diff --cached --quiet -- "hist" || MSG="$MSG；hist/ 新存档月份"
           git diff --cached --quiet -- "_EPS发布记录.csv" || MSG="$MSG；EPS 发布记录更新"
           git diff --cached --quiet -- "_EPS自下而上.csv" || MSG="$MSG；EPS 自下而上推算新季度"
