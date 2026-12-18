@@ -56,6 +56,12 @@ def main():
             f = al["flags"].get(rule["key"]) or []
             if f and f[-1] and not (len(f) > 1 and f[-2]):
                 newly.append(rule)
+        # 宽度背离（2026-12-18 加）不在 alerts 里（不进计数），但同样要提醒：橙色线段亮的第一天报一次
+        bf, br = d["series"].get("breadth_flag") or [], d.get("breadth") or {}
+        if bf and bf[-1] and not (len(bf) > 1 and bf[-2]):
+            newly.append({"key": "breadth", "name": "宽度背离（橙色线段）",
+                          "desc": f"纳指在一年高点 {br.get('gate', .02):.0%} 以内，宽度背离分 ≥ {br.get('th', 80):g}"
+                                  f" 连 {br.get('persist', 3)} 日：指数在高位、多数成分股掉队。提示下行风险变大，不是择时信号。"})
     json.dump({"last_as_of": as_of}, open(state_p, "w", encoding="utf-8"))
 
     print(f"截至 {as_of}：最优拟合红点温度 {d['temperature_sell']}（门槛 {d['sell_threshold']:g}）  "
