@@ -331,6 +331,104 @@ def retest_payload(close, V, dates, A, snap=None, production=True):
     return payload, state
 
 
+# —— 宽度背离（纳指图上的橙色线段，2026-12-18 冻结）：读数卡片、历史各段、预先登记。规则与来历见 breadth_signal.py ——
+BREADTH_CSV = os.path.join(BASE, "_宽度背离预登记.csv")
+BREADTH_COLS = ["首日", "宽度背离分", "纳指收盘", "纳指距一年高点", "站上50日线占比", "站上200日线占比",
+                "距一年高点10%以内占比", "新高减新低20日均", "涨跌线距一年高点", "等权相对市值加权63日", "登记时间"]
+
+
+def breadth_payload(b, close, BS, A):
+    """当前读数、六项分项、历史各段（含之后的走势），供卡片展示。close：QQQ 收盘（截止日为止）。"""
+    num = lambda v, n=1: None if v is None or not np.isfinite(v) else round(float(v), n)
+    sc = b["score"].dropna()
+    t = sc.index[-1] if len(sc) else None
+    c = close.dropna()
+    tops = [p for p, _ in A.drawdown_tops(c)]
+    eps = []
+    for a, z, n in BS.episodes(b["flag"]):
+        ia, iz = c.index.get_indexer([a])[0], c.index.get_indexer([z])[0]
+        if ia < 0 or iz < 0:
+            continue
+        hi = c.iloc[ia:iz + 1].max()
+        done = iz + BS.REG_FWD < len(c)
+        after = c.iloc[ia: min(len(c), iz + BS.REG_FWD + 1)].min()
+        top = next((p for p in tops if ia - 5 <= c.index.get_loc(p) <= iz + BS.REG_FWD), None)
+        eps.append({"first": f"{a:%Y-%m-%d}", "last": f"{z:%Y-%m-%d}", "days": int(n),
+                    "peak_score": num(b["score"].loc[a:z].max()),
+                    "low": num((after / hi - 1) * 100), "low_done": bool(done),
+                    "low63": (lambda v: None if v is None else num(v * 100))(BS.outcome(c, a)),
+                    "top": None if top is None else f"{top:%Y-%m-%d}"})
+    now = None
+    if t is not None:
+        now = {"date": f"{t:%Y-%m-%d}", "score": num(sc.iloc[-1]), "gate": bool(b["gate"].get(t, False)),
+               "dd": num(b["dd"].get(t, np.nan), 2), "flag": bool(b["flag"].get(t, False)),
+               "comps": [{"key": k, "name": nm, "raw": num(b["raw"][k].get(t, np.nan), 2),
+                          "pct": num(b["pct"][k].get(t, np.nan))} for k, nm in BS.COMPS]}
+    return {"frozen": "2026-12-18", "win": BS.WIN, "min_ref": BS.MIN_REF, "gate": BS.GATE, "th": BS.TH,
+            "persist": BS.PERSIST, "gap": BS.GAP, "fwd": BS.REG_FWD, "now": now, "episodes": eps,
+            "days": int(b["flag"].sum()), "first_score": (f"{sc.index[0]:%Y-%m-%d}" if len(sc) else None)}
+
+
+def breadth_reg(b, close, BS, write=False):
+    """预先登记：起算日（含）之后每一段的首日追加进 _宽度背离预登记.csv，只追加、不改写。
+    write=True 只在 GitHub 每日流水线（生产数据 + ALT_SNAPSHOT=1）；本地与 --raw 只读，也不创建文件。"""
+    old = (pd.read_csv(BREADTH_CSV, dtype=str).fillna("") if os.path.exists(BREADTH_CSV)
+           else pd.DataFrame(columns=BREADTH_COLS))
+    have = pd.to_datetime(old["首日"]) if len(old) else pd.Series(dtype="datetime64[ns]")
+    now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    f2 = lambda v: "" if v is None or not np.isfinite(v) else f"{float(v):.2f}"
+    new = []
+    for a, _, _ in BS.episodes(b["flag"]):
+        if a < pd.Timestamp(BS.REG_FROM):
+            continue
+        # 数据修订可能让同一段的首日挪一两天：45 个自然日内已登记的算同一段
+        if len(have) and ((have - a).abs() <= pd.Timedelta(days=BS.REG_DEDUP_DAYS)).any():
+            continue
+        r = b["raw"].loc[a]
+        new.append([f"{a:%Y-%m-%d}", f2(b["score"].get(a)), f2(close.get(a, np.nan)), f2(b["dd"].get(a))]
+                   + [f2(r[k]) for k, _ in BS.COMPS] + [now])
+    if write:
+        if not os.path.exists(BREADTH_CSV):
+            pd.DataFrame(columns=BREADTH_COLS).to_csv(BREADTH_CSV, index=False, encoding="utf-8")
+        if new:
+            pd.DataFrame(new, columns=BREADTH_COLS).to_csv(BREADTH_CSV, mode="a", header=False, index=False,
+                                                          encoding="utf-8")
+            print(f"  宽度背离登记：新增 {len(new)} 段 → {os.path.basename(BREADTH_CSV)}")
+        rows = pd.concat([old, pd.DataFrame(new, columns=BREADTH_COLS)], ignore_index=True) if new else old
+    else:
+        rows = old
+    c = close.dropna()
+    firsts = [pd.Timestamp(x) for x in rows["首日"]]
+    out = []
+    for _, r in rows.iterrows():
+        t = pd.Timestamp(r["首日"])
+        lo = BS.outcome(c, t)
+        i = c.index.get_indexer([t])[0]
+        ret30 = (float(c.iloc[i + BS.REG_FWD_SHOW] / c.iloc[i] - 1)
+                 if 0 <= i and i + BS.REG_FWD_SHOW < len(c) else None)   # 只作描述，不参与评判
+        out.append({"date": r["首日"], "score": r["宽度背离分"], "dd": r["纳指距一年高点"], "logged": r["登记时间"],
+                    "low": None if lo is None else round(lo * 100, 2),
+                    "ret30": None if ret30 is None else round(ret30 * 100, 2)})
+    return {"from": BS.REG_FROM, "fwd": BS.REG_FWD, "fwd_show": BS.REG_FWD_SHOW, "min": BS.REG_MIN,
+            "p_cut": BS.REG_P, "draws": BS.REG_DRAWS, "rows": out,
+            "judge": BS.reg_judge(firsts, c, BS.gate_of(c)[0])}
+
+
+def breadth_recall(snap, close, BS, A):
+    """抓顶：漏报登记表里顶的日期在起算日（含）之后的下跌顶，宽度背离以信号快照为准（快照加这一列以前的日子按不亮计，
+    平移也只在有这一列的日子里做），按 alt_engine.recall_judge 同一套循环平移检验。"""
+    old = (pd.read_csv(RECALL_CSV, parse_dates=["下跌顶"]) if os.path.exists(RECALL_CSV)
+           else pd.DataFrame(columns=RECALL_COLS))
+    tops = [pd.Timestamp(x) for x in old["下跌顶"] if pd.Timestamp(x) >= pd.Timestamp(BS.REG_FROM)]
+    cal = close.dropna().index
+    col = pd.to_numeric(snap["宽度背离"], errors="coerce") if "宽度背离" in snap.columns else pd.Series(dtype=float)
+    rows = []
+    for p in tops:
+        win = A.recall_window(cal, p) if p in cal else []
+        rows.append({"top": f"{p:%Y-%m-%d}", "lit": bool((col.reindex(win).fillna(0) > 0).any())})
+    return {"rows": rows, "judge": A.recall_judge(tops, col, cal)}
+
+
 # —— 每日信号快照（2026-09-30 加）——
 # 页面上的历史读数每次都按"今天的成分股名单 + 今天的十年数据"从头重算：名单季度调整、数据起点后移都会改写
 # 历史红/蓝/黄点（实测：只换 3 只成分股，2018-08-27、28 的红点消失；起点后移一年，2022-01-20 的黄点推迟到 01-24）。
@@ -342,8 +440,11 @@ SNAP_FLAGS = (("实心红点", "hot", "red"), ("空心红点", "hot_ad", "red_ad
 # 2026-12-15 起在末尾追加 ERP 分项（旧行留空）：ERP 值、反向分位、盈利同比权重 W、当天用到的 EPS 所属季末与数值。
 # 以后复核蓝点不必再反推当时的盈利版本。所属期与 EPS 只在「当日」行写（补记行是今天重算的，不代表当时）。
 SNAP_ERP_COLS = ["ERP", "ERP反向分位", "ERP权重W", "EPS所属期", "EPS"]
+# 2026-12-18 起再在末尾追加宽度背离的分数与是否亮（旧行留空）。不进 SNAP_FLAGS：live.py 只认红蓝黄点。
+SNAP_BREADTH_COLS = ["宽度背离分", "宽度背离"]
 SNAP_COLS = (["日期", "来源", "红点温度", "红点门槛", "自适应门槛"] + [c for c, _, _ in SNAP_FLAGS]
-             + ["蓝点温度", "TDC", "VIX", "策略状态", "策略持仓", "记录时间", "代码版本"] + SNAP_ERP_COLS)
+             + ["蓝点温度", "TDC", "VIX", "策略状态", "策略持仓", "记录时间", "代码版本"] + SNAP_ERP_COLS
+             + SNAP_BREADTH_COLS)
 
 
 def snap_load():
@@ -373,6 +474,7 @@ def snap_append(d, s):
         return 0
     at = lambda key, i, src=S: (lambda v: "" if v is None else v)((src.get(key) or [None] * len(dates))[i])
     flag = lambda key, i: ("" if F.get(key) is None else int(bool(F[key][i])))
+    bflag = lambda i: ("" if S.get("breadth_flag") is None else int(bool(S["breadth_flag"][i])))
     now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
     sha = os.environ.get("GITHUB_SHA", "")[:7]
     ee = d.get("erp_eps") or {}
@@ -386,7 +488,8 @@ def snap_append(d, s):
                        "", "",  # 保留历史CSV的两列位置；取消持仓功能后不再写入
                        now, sha]
                     + [at("erp_raw", i), at("erp_rank", i), at("erp_w", i),
-                       ee.get("period", "") if today else "", ee.get("eps", "") if today else ""])
+                       ee.get("period", "") if today else "", ee.get("eps", "") if today else ""]
+                    + [at("breadth_score", i), bflag(i)])
     if s is None and not os.path.exists(SNAP_CSV):
         pd.DataFrame(columns=SNAP_COLS).to_csv(SNAP_CSV, index=False, encoding="utf-8")
     else:
@@ -554,6 +657,20 @@ def patch(d, E, A, log=False):
                      f"<b>趋势结构</b>：SPY 距 200 日均线的偏离（取负）、SPY 120 日涨幅（取负）、SPY 50 日均线 ÷ 200 日均线 − 1（取负）")})
     except Exception as exc:                      # 缺数据时整块跳过，不要让页面挂掉
         print(f"  ! 趋势下跌预警未计算：{exc}")
+
+    # —— 宽度背离（纳指图上的橙色线段，2026-12-18）：纳指在高位、多数成分股掉队。计算核心在 breadth_signal.py ——
+    # 与二次顶一样只加独立序列与独立子树：不进 alerts、不进计数，红蓝黄点的计算与统计一概不动。
+    try:
+        import breadth_signal as BS
+        b = BS.compute(getattr(E, "RAW", None))
+        d["series"]["breadth_score"] = ser(b["score"])
+        d["series"]["breadth_flag"] = [bool(v) for v in b["flag"].reindex(dates).fillna(False)]
+        d["series"]["breadth_gate"] = [bool(v) for v in b["gate"].reindex(dates).fillna(False)]
+        d["breadth"] = breadth_payload(b, tgt["close"].loc[:d["as_of"]], BS, A)
+        d["breadth"]["registry"] = breadth_reg(b, tgt["close"].loc[:d["as_of"]], BS,
+                                               write=log and os.environ.get("ALT_SNAPSHOT") == "1")
+    except Exception as exc:                      # 缺数据时整块跳过，不要让页面挂掉
+        print(f"  ! 宽度背离未计算：{exc}")
 
     # —— 红点有效性检验（2026-09-24）：自适应门槛（空心红点）、滚动 IC、预先登记（近 2 年触发频率 2026-10-11 取消）——
     # 全部在全历史上算（温度与标的都用 rawdf 的索引），再截到展示窗口；来历见 alt_engine 的常量注释。
@@ -809,6 +926,13 @@ def main():
     rt = d["validity"]["retest"]
     rt["registry"] = retest_reg({"periods": rt["periods"]}, E.load(TARGET)["close"].loc[:d["as_of"]], A,
                                 write=a.raw is None and os.environ.get("ALT_SNAPSHOT") == "1", production=a.raw is None)
+    # —— 宽度背离抓顶（2026-12-18 加）：宽度背离同样只认快照，下跌顶与漏报登记共用一张表；算不出来就不显示 ——
+    if snap is not None and d.get("breadth"):
+        try:
+            import breadth_signal as BS
+            d["breadth"]["recall"] = breadth_recall(snap, E.load(TARGET)["close"].loc[:d["as_of"]], BS, A)
+        except Exception as exc:
+            print(f"  ! 宽度背离抓顶未计算：{exc}")
     d["vix_term_release"] = vix_term_chart_data(d["series"]["dates"], d["alerts"]["flags"]["cold"],
                                               E.RAW, refresh=a.refresh_vix_term)
     json.dump(d, open(out_json, "w", encoding="utf-8"), ensure_ascii=False)
@@ -841,6 +965,14 @@ def main():
             print(f"漏报登记 自 {rc['from']}：" + "；".join(
                 f"{k} 下跌顶 {j['n']} 个、抓到 {j['caught'] if j['caught'] is not None else 0} 个/{j['verdict']}"
                 + (f"（p = {j['p']:.3f}）" if j["p"] is not None else "") for k, j in rc["judge"].items()))
+    br = d.get("breadth")
+    if br:
+        nw, rg = br.get("now") or {}, br["registry"]
+        print(f"宽度背离：截止 {nw.get('date')} 分 {nw.get('score')}（门槛 {br['th']:g}、连 {br['persist']} 日）  "
+              f"纳指距一年高点 {nw.get('dd')}%{'（在高位）' if nw.get('gate') else ''}  "
+              f"{'亮' if nw.get('flag') else '不亮'}  历史 {br['days']} 天 / {len(br['episodes'])} 段  "
+              f"登记 自 {rg['from']}：{len(rg['rows'])} 段/{rg['judge']['verdict']}"
+              + (lambda r: f"  抓顶 {r['judge']['n']} 个/{r['judge']['verdict']}" if r else "")(br.get("recall")))
     for k, fl in d["alerts"]["flags"].items():
         pos = np.where(np.array(fl))[0]
         if not len(pos):

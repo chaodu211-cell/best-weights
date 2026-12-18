@@ -832,6 +832,220 @@ def t_eps_bottomup():
 
 t_eps_bottomup()
 
+
+# ---- 宽度背离（橙色线段，2026-12-18 冻结）----
+def _breadth_synth(seed=7, n=1500, k=40, div=40, at_high=True):
+    """合成数据：前面健康上涨；最后 div 天 30 只股票下跌、10 只上涨。at_high=True 时纳指这段天天创新高，
+    False 时纳指同样在涨，但比一年高点低 15% 左右。"""
+    rng = np.random.default_rng(seed)
+    cal = pd.bdate_range("2015-01-01", periods=n)
+    drift = np.full((n, k), 0.0006)
+    drift[-div:, :30], drift[-div:, 30:] = -0.006, 0.004
+    r = drift + rng.normal(0, 0.012, (n, k)) + rng.normal(0, 0.006, (n, 1))
+    const = pd.DataFrame(100 * np.exp(np.cumsum(r, axis=0)), index=cal, columns=[f"S{i:02d}" for i in range(k)])
+    nv = 100 * np.exp(np.cumsum(rng.normal(0.0005, 0.009, n)))
+    base = nv[:-div].max() if at_high else nv[-div - 1] * 0.85
+    nv[-div:] = base * 1.001 ** np.arange(1, div + 1)
+    ndx = pd.Series(nv, index=cal)
+    rsp = pd.Series(100 * np.exp(np.cumsum(np.log(const / const.shift(1)).fillna(0).mean(axis=1))), index=cal)
+    member = pd.DataFrame(True, index=cal, columns=const.columns)
+    return const, member, ndx, ndx.copy(), rsp
+
+
+def t_breadth():
+    import os, tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import breadth_signal as BS
+    import alt_engine as A
+    import make_alt_page as M
+
+    print("\n[宽度背离] 读数、条件分位、亮灯规则与无前视")
+    # 1) 六项读数 vs 逐日独立实现：带缺数（晚上市）与在册空档
+    rng = np.random.default_rng(3)
+    cal = pd.bdate_range("2020-01-01", periods=420)
+    px = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, .015, (420, 12)), axis=0)), index=cal,
+                      columns=[f"T{i}" for i in range(12)])
+    px.iloc[:150, 3] = np.nan                       # 晚上市
+    mem = pd.DataFrame(True, index=cal, columns=px.columns)
+    mem.iloc[:300, 5] = False                       # 300 日才进名单
+    mem.iloc[350:, 7] = False                       # 350 日被剔除
+    spy = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, .01, 420))), index=cal)
+    rsp = spy * np.exp(np.cumsum(rng.normal(0, .003, 420)))
+    got = BS.measures(px, mem, spy, rsp)
+    v, mv = px.to_numpy(), mem.to_numpy()
+
+    def share_at(i, test, win):
+        hit = tot = 0
+        for j in range(v.shape[1]):
+            w = v[i - win + 1: i + 1, j] if i >= win - 1 else None
+            if not mv[i, j] or np.isnan(v[i, j]) or w is None or np.isnan(w).any():
+                continue
+            tot += 1
+            hit += bool(test(v[i, j], w))
+        return np.nan if tot == 0 else hit / tot * 100
+
+    ref = {"ma50": lambda i: share_at(i, lambda c, w: c > w.mean(), 50),
+           "ma200": lambda i: share_at(i, lambda c, w: c > w.mean(), 200),
+           "near10": lambda i: share_at(i, lambda c, w: c >= w.max() * .9, 252)}
+    hl = lambda i: share_at(i, lambda c, w: c >= w.max(), 252) - share_at(i, lambda c, w: c <= w.min(), 252)
+    days = [260, 299, 300, 349, 350, 419]
+    err = max(abs(got[k].iloc[i] - f(i)) for k, f in ref.items() for i in days)
+    err_hl = max(abs(got["hl20"].iloc[i] - np.mean([hl(t) for t in range(i - 19, i + 1)])) for i in days if i >= 270)
+    adv = np.zeros(420)
+    for i in range(1, 420):
+        a = d = n = 0
+        for j in range(v.shape[1]):
+            if mv[i, j] and mv[i - 1, j] and not np.isnan(v[i, j]) and not np.isnan(v[i - 1, j]):
+                n += 1; a += v[i, j] > v[i - 1, j]; d += v[i, j] < v[i - 1, j]
+        adv[i] = (a - d) / n * 100 if n else 0
+    adl = pd.Series(np.cumsum(adv), index=cal)
+    err_adl = (got["adl"] - (adl - adl.rolling(252, min_periods=252).max())).abs().max()
+    ew = rsp / spy
+    err_ew = (got["ew63"] - (ew / ew.shift(63) - 1) * 100).abs().max()
+    chk("宽度背离：六项读数与逐日独立实现一致（含晚上市、进出名单）",
+        err < 1e-9 and err_hl < 1e-9 and err_adl < 1e-9 and err_ew < 1e-9,
+        f"均线/高点 {err:.1e} 新高新低 {err_hl:.1e} 涨跌线 {err_adl:.1e} 等权 {err_ew:.1e}")
+
+    # 2) 条件分位：只拿过去 win 日里 gate 为真的日子，不含当天，mean-rank 口径
+    x = pd.Series(rng.normal(size=500), index=pd.bdate_range("2020-01-01", periods=500))
+    g = pd.Series(rng.random(500) < .4, index=x.index)
+    cp = BS.cond_pct(x, g, win=60, min_ref=10)
+    refp = []
+    for i in range(500):
+        rr = [x.iloc[j] for j in range(max(0, i - 60), i) if g.iloc[j]]
+        refp.append(sps.percentileofscore(rr, x.iloc[i], kind="mean") if len(rr) >= 10 else np.nan)
+    refp = pd.Series(refp, index=x.index)
+    chk("条件分位与 scipy（只取 gate 日、不含当天）一致",
+        bool(((cp - refp).abs().max() < 1e-9) and cp.isna().equals(refp.isna())))
+    y = pd.Series(np.arange(30, dtype=float), index=x.index[:30])
+    chk("条件分位：当天不进参照（创新高 = 100，不是 (n−0.5)/n）",
+        BS.cond_pct(y, pd.Series(True, index=y.index), win=60, min_ref=5).iloc[-1] == 100)
+    chk("条件分位：参照日不足 min_ref 天不出数",
+        BS.cond_pct(y, pd.Series(True, index=y.index), win=60, min_ref=5).iloc[:5].isna().all())
+
+    # 3) 亮灯：分数 ≥ 门槛（等号算）且纳指在高位，连 3 日；段与段相隔 > 30 个交易日才分开
+    ix = pd.bdate_range("2024-01-01", periods=8)
+    sc = pd.Series([80, 80, 80, 79.9, 90, 90, 90, 90], index=ix, dtype=float)
+    gt = pd.Series([True] * 5 + [False] + [True] * 2, index=ix)
+    chk("亮灯：恰好 80 连 3 日亮；中间一天不在高位就断",
+        BS.flag_of(sc, gt).tolist() == [False, False, True, False, False, False, False, False])
+    fl = pd.Series(False, index=pd.bdate_range("2024-01-01", periods=100))
+    fl.iloc[[0, 30, 61, 62]] = True
+    chk("分段：相隔 30 日同一段，31 日另起一段", [(a, n) for a, _, n in BS.episodes(fl)] == [(fl.index[0], 2), (fl.index[61], 2)])
+    chk("纳指在高位：距一年最高不到 2%，不满一年不判",
+        (lambda gg: not gg.iloc[250] and bool(gg.iloc[251]) and bool(gg.iloc[252]) and not gg.iloc[253])(
+            BS.gate_of(pd.Series([100.0] * 252 + [98.01, 97.99], index=pd.bdate_range("2020-01-01", periods=254)))[0]))
+
+    # 4) 合成的「指数新高、多数股票掉队」：亮；同样的掉队但指数离高点 15%：不亮
+    syn = _breadth_synth()
+    b = BS.compute_from(*syn)
+    f = b["flag"]
+    chk("合成背离：指数新高、四分之三股票下跌 → 亮，之前几乎不亮",
+        f.iloc[-20:].mean() >= .9 and f.iloc[:-45].mean() < .05, f"最后20日亮 {f.iloc[-20:].mean():.2f}，之前 {f.iloc[:-45].mean():.3f}")
+    b_low = BS.compute_from(*_breadth_synth(at_high=False))
+    chk("合成背离：同样掉队但纳指离一年高点 15% → 不亮（分数照算）",
+        not b_low["flag"].iloc[-40:].any() and b_low["score"].iloc[-1] > 80, f"分数 {b_low['score'].iloc[-1]:.1f}")
+    chk("任一项缺读数当天不出分", b["score"].isna().equals(b["pct"].isna().any(axis=1)))
+
+    # 5) 无前视：截断重算与篡改未来，过去的分数与亮灯不变
+    const, member, ndx, spy_s, rsp_s = syn
+    same = True
+    for stop in (1300, 1462, 1470, 1490):
+        part = BS.compute_from(const.iloc[:stop], member.iloc[:stop], ndx.iloc[:stop], spy_s.iloc[:stop], rsp_s.iloc[:stop])
+        same &= part["score"].equals(b["score"].iloc[:stop]) and part["flag"].equals(b["flag"].iloc[:stop])
+    c2, n2 = const.copy(), ndx.copy()
+    c2.iloc[1470:] *= 3; n2.iloc[1470:] /= 2
+    alt = BS.compute_from(c2, member, n2, n2.copy(), rsp_s)
+    chk("无前视：截断重算、篡改未来价格，过去的分数与亮灯都不变", same and
+        alt["score"].iloc[:1470].equals(b["score"].iloc[:1470]) and alt["flag"].iloc[:1470].equals(b["flag"].iloc[:1470]))
+
+    print("[宽度背离] 预先登记、抓顶与快照")
+    close = ndx
+    ep = BS.episodes(b["flag"])
+    first = ep[-1][0]
+    with tempfile.TemporaryDirectory(prefix="breadth-unit-") as tmp:
+        path = Path(tmp) / "_宽度背离预登记.csv"
+        with patch.object(M, "BREADTH_CSV", str(path)), patch.object(BS, "REG_FROM", f"{first - pd.Timedelta(days=1):%Y-%m-%d}"):
+            out = M.breadth_reg(b, close, BS, write=False)
+            chk("登记：本地（write=False）不创建文件", not path.exists() and not out["rows"])
+            one = dict(b, flag=b["flag"].copy())
+            one["flag"].iloc[-10:] = False
+            M.breadth_reg(one, close, BS, write=True)
+            head = path.read_bytes()
+            out = M.breadth_reg(one, close, BS, write=True)
+            chk("登记：起算日后的段首日只记一次，重跑不重复", len(out["rows"]) == 1 and out["rows"][0]["date"] == f"{first:%Y-%m-%d}"
+                and path.read_bytes() == head)
+            moved = dict(b, flag=b["flag"].shift(2, fill_value=False))
+            M.breadth_reg(moved, close, BS, write=True)
+            chk("登记：数据修订让首日挪两天，45 天内算同一段", path.read_bytes() == head)
+            ix2 = b["flag"].index
+            more = pd.concat([b["flag"], pd.Series(False, index=pd.bdate_range(ix2[-1] + pd.Timedelta(days=1), periods=80))])
+            more.iloc[-3:] = True
+            ext = {k: (v.reindex(more.index) if hasattr(v, "reindex") else v) for k, v in b.items()}
+            ext["flag"] = more
+            cl2 = close.reindex(more.index).ffill()
+            out = M.breadth_reg(ext, cl2, BS, write=True)
+            chk("登记：新的一段只追加，原有字节不改写", len(out["rows"]) == 2 and path.read_bytes().startswith(head))
+            chk("登记：不满 63 日的结果留空", out["rows"][-1]["low"] is None)
+            reg = pd.read_csv(path, dtype=str)
+            chk("登记表：表头固定", list(reg.columns) == M.BREADTH_COLS)
+
+    gate = BS.gate_of(close)[0]
+    with patch.object(BS, "REG_FROM", f"{close.index[300]:%Y-%m-%d}"):
+        days5 = list(close.index[[400, 500, 600, 700, 800]])
+        j1, j2 = BS.reg_judge(days5, close, gate), BS.reg_judge(days5, close, gate)
+        chk("评判：满 5 段才判，固定随机种子可复现", j1 == j2 and j1["n_known"] == 5 and j1["p"] is not None
+            and j1["verdict"] in ("通过", "未通过"))
+        chk("评判：不足 5 段保持累积中", BS.reg_judge(days5[:4], close, gate)["verdict"] == "累积中")
+        flat = pd.Series(100.0, index=close.index)
+        jf = BS.reg_judge(days5, flat, BS.gate_of(flat)[0])
+        chk("评判：随机跌得一样深算不利一边，p = 1 未通过", jf["p"] == 1 and jf["verdict"] == "未通过")
+        chk("评判：结果未满 63 日的段不计入", BS.reg_judge([close.index[-10]], close, gate)["n_known"] == 0)
+    chk("结果：首日之后 63 日内最低收盘 ÷ 首日收盘 − 1，第 64 日不算", abs(BS.outcome(pd.Series([100.0] + [90.0] * 62 + [80.0, 50.0]),
+        0) + .2) < 1e-12 and BS.outcome(pd.Series([100.0] * 63), 0) is None)
+
+    with tempfile.TemporaryDirectory(prefix="breadth-recall-") as tmp:
+        cal3 = close.index
+        top = cal3[1450]
+        rc = pd.DataFrame([[f"{top:%Y-%m-%d}", f"{cal3[1460]:%Y-%m-%d}", 0, 0, "", "", "", "x"]], columns=M.RECALL_COLS)
+        rc.to_csv(Path(tmp) / "r.csv", index=False)
+        snap = pd.DataFrame({"宽度背离": [""] * 1400 + [0] * 100}, index=cal3[:1500])
+        snap.iloc[1425, 0] = 1                      # 顶前 25 日亮过
+        with patch.object(M, "RECALL_CSV", str(Path(tmp) / "r.csv")), patch.object(BS, "REG_FROM", f"{cal3[1300]:%Y-%m-%d}"):
+            r1 = M.breadth_recall(snap, close, BS, A)
+            snap.iloc[1425, 0] = 0
+            snap.iloc[1415, 0] = 1                  # 顶前 35 日：窗口外
+            r2 = M.breadth_recall(snap, close, BS, A)
+        chk("抓顶：顶前 30 日内亮过算抓到，窗口外不算；不足 5 个顶累积中",
+            r1["rows"][0]["lit"] and not r2["rows"][0]["lit"] and r1["judge"]["caught"] == 1 and r2["judge"]["caught"] == 0
+            and r1["judge"]["verdict"] == "累积中")
+
+    chk("快照：末尾追加宽度背离分、宽度背离两列，红蓝黄列不变（live.py 依赖）",
+        M.SNAP_COLS[-2:] == ["宽度背离分", "宽度背离"] and [c for c, _, _ in M.SNAP_FLAGS] ==
+        ["实心红点", "空心红点", "实心蓝点", "空心蓝点", "黄点"])
+    with tempfile.TemporaryDirectory(prefix="breadth-snap-") as tmp:
+        sp_ = Path(tmp) / "snap.csv"
+        old_cols = [c for c in M.SNAP_COLS if c not in M.SNAP_BREADTH_COLS]
+        pd.DataFrame([["2026-12-17", "当日"] + ["1"] * (len(old_cols) - 2)], columns=old_cols).to_csv(sp_, index=False)
+        before = pd.read_csv(sp_, dtype=str, keep_default_na=False)
+        dd = {"series": {"dates": ["2026-12-17", "2026-12-18"], "breadth_score": [70.5, 83.2],
+                         "breadth_flag": [False, True]}, "alerts": {"flags": {}}}
+        with patch.object(M, "SNAP_CSV", str(sp_)):
+            n = M.snap_append(dd, M.snap_load())
+        after = pd.read_csv(sp_, dtype=str, keep_default_na=False)
+        chk("快照：旧文件补两列空值、旧行不动，新行写分数与 0/1", n == 1 and list(after.columns) == M.SNAP_COLS
+            and after.loc[0, old_cols].equals(before.loc[0, old_cols]) and after.loc[0, "宽度背离"] == ""
+            and after.loc[1, "宽度背离分"] == "83.2" and after.loc[1, "宽度背离"] == "1")
+
+    chk("宽度背离：冻结参数固定", (BS.REG_FROM, BS.TH, BS.PERSIST, BS.GATE, BS.WIN, BS.MIN_REF, BS.HI_WIN, BS.GAP,
+        BS.REG_FWD, BS.REG_MIN, BS.REG_P, BS.REG_DRAWS, BS.REG_SEED, BS.REG_DEDUP_DAYS) ==
+        ("2026-12-19", 80.0, 3, .02, 1260, 120, 252, 30, 63, 5, .10, 10000, 20261218, 45))
+
+
+t_breadth()
+print("\n宽度背离用例全部通过" if ok else "\n宽度背离用例有失败")
+
 # 退出码：任一 chk 失败即非零。CI 靠这个判定成败——
 # 没有它的话，脚本打印一堆 FAIL 仍然 exit 0，workflow 会一路绿灯放行。
 if not ok:
