@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-01",
+ "updated": "2027-01-01",
  "source": "stockanalysis.com 发行商页面的基金全称",
  "rule": "单股 ETF 做多倍率 > 1，做空倍率 ≤ −1；GOOG 并入 GOOGL",
  "stocks": {
@@ -391,15 +391,6 @@
    ],
    "short": []
   },
-  "MCHP": {
-   "long": [
-    [
-     "MCHU",
-     2.0
-    ]
-   ],
-   "short": []
-  },
   "META": {
    "long": [
     [
@@ -451,7 +442,12 @@
      2.0
     ]
    ],
-   "short": []
+   "short": [
+    [
+     "MRVQ",
+     -2.0
+    ]
+   ]
   },
   "MSFT": {
    "long": [
@@ -800,6 +796,15 @@
    "long": [
     [
      "UNHU",
+     2.0
+    ]
+   ],
+   "short": []
+  },
+  "VLO": {
+   "long": [
+    [
+     "VLOX",
      2.0
     ]
    ],
